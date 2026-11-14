@@ -2,14 +2,15 @@
 
 # 🤖 OpenClaw Echo `v1.0.0`
 
-**A Resilient, Multi-Tenant Autonomous AI Agent Framework with Multi-Provider Routing, 4-Layer Turso Persistent Memory, GraphRAG, and Sandbox Isolation.**
+**A Resilient, Chat-Scoped Autonomous AI Agent Framework with Multi-Provider Routing, 4-Layer Turso Persistent Memory, Graph-Augmented Retrieval, and Sandbox Isolation.**
 
-[![Version](https://img.shields.io/badge/Release-v1.0.0--Restricted--Go-blue?style=for-the-badge)](https://github.com/roqaiahanjum/OpenClaw-echo)
+[![Release](https://img.shields.io/badge/Release-v1.0.0--Restricted--Go-blue?style=for-the-badge)](https://github.com/roqaiahanjum/OpenClaw-echo)
+[![CI](https://github.com/roqaiahanjum/OpenClaw-echo/actions/workflows/ci.yml/badge.svg)](https://github.com/roqaiahanjum/OpenClaw-echo/actions/workflows/ci.yml)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-007ACC?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-22.12+-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Turso](https://img.shields.io/badge/Turso-Cloud_SQLite-4FF8D2?style=for-the-badge&logo=sqlite&logoColor=black)](https://turso.tech/)
-[![Google Gemini](https://img.shields.io/badge/Google_Gemini-2.5_Flash-8E75B2?style=for-the-badge&logo=googlebard&logoColor=white)](https://aistudio.google.com/)
-[![Groq](https://img.shields.io/badge/Groq-Llama_3_8B-F55036?style=for-the-badge&logo=groq&logoColor=white)](https://groq.com/)
+[![Google Gemini](https://img.shields.io/badge/Google_Gemini-gemini--3.5--flash--lite-8E75B2?style=for-the-badge&logo=googlebard&logoColor=white)](https://aistudio.google.com/)
+[![Groq](https://img.shields.io/badge/Groq-openai%2Fgpt--oss--20b-F55036?style=for-the-badge&logo=groq&logoColor=white)](https://groq.com/)
 [![Telegram](https://img.shields.io/badge/Telegram-Telegraf-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://telegram.org/)
 [![Tests](https://img.shields.io/badge/Tests-100%25_Passing-brightgreen?style=for-the-badge)](https://github.com/roqaiahanjum/OpenClaw-echo)
 
@@ -19,40 +20,103 @@
 
 ## 📖 Overview
 
-**OpenClaw Echo v1.0.0** is an enterprise-grade autonomous AI agent framework built in TypeScript. Engineered for high availability, multi-step task delegation, resilient cloud persistence, and strict tenant isolation, OpenClaw Echo operates seamlessly through a **Telegram Bot interface** and an Express telemetry backend.
+**OpenClaw Echo v1.0.0** is an autonomous AI agent framework built in TypeScript and Node.js. Designed for high availability, multi-step task delegation, resilient cloud persistence, and strict chat-scoped memory isolation, OpenClaw Echo operates through a **Telegram Bot interface** and an Express web telemetry backend.
 
-OpenClaw Echo features a multi-provider model routing waterfall (Groq Fast + Google Gemini Flash), durable multi-tenant memory backed by **Turso Cloud SQLite**, autonomous multi-agent swarms (ACP protocol), and an honest, security-gated coding sandbox.
+OpenClaw Echo features a multi-provider model routing waterfall (Groq Fast primary + Google Gemini Flash fallback), durable chat-scoped memory backed by **Turso Cloud SQLite**, an Agent Communication Protocol (ACP) multi-agent worker swarm, relational graph-augmented retrieval, and an honest, security-gated coding sandbox.
 
 ---
 
 ## 🔑 Key Architectural Capabilities
 
 ### 1. Multi-Provider Waterfall Router
-- **Primary Fast Engine:** Routes requests through **Groq (Llama 3 8B)** for sub-second classification and reasoning.
-- **Failover Cascade:** Automatically falls back to **Google Gemini 2.5 Flash** on rate limits (`HTTP 429`), network timeouts, or quota errors.
+- **Primary Fast Engine:** Routes requests through **Groq Fast (`openai/gpt-oss-20b`)** for sub-second classification, extraction, and code generation.
+- **Failover Cascade:** Automatically cascades to **Google Gemini Flash (`gemini-3.5-flash-lite`)** upon rate limits (`HTTP 429`), network timeouts, or provider connection drops.
 - **Circuit Breakers:** Features independent 5-minute cooldown timers per provider with exponential backoff and jitter.
 
-### 2. 4-Layer Multi-Tenant Memory + GraphRAG
-Durable, isolated persistent storage powered by **Turso Cloud SQLite** (native HTTP Pipeline REST protocol) and local fallback:
-1. **Layer 1 (Short-Term Dialogue):** Turn-by-turn conversation history partitioned strictly by `chat_id` and user ID.
-2. **Layer 2 (Vector Semantic Retrieval):** 768-dim semantic vector store with **tenant metadata pre-filtering**. Untagged legacy vectors are blocked, and modified facts immediately invalidate and refresh cached vector representations.
-3. **Layer 3 (Structured Knowledge Facts):** Key-value facts scoped per tenant (`[tenant_id][category] key: value`) for user preferences and project configurations.
-4. **Layer 4 (Summaries):** Hierarchical conversation summaries isolated per chat with automatic schema migrations (`chat_id` column).
-5. **GraphRAG:** Dual regex and LLM triple extraction (`subject -> predicate -> object`) with relational sub-graph traversals.
+### 2. 4-Layer Chat-Scoped Memory Isolation + Graph-Augmented Retrieval
+Durable, isolated persistent storage powered by **Turso Cloud SQLite** (native HTTP Pipeline REST protocol) with local SQLite fallback:
+1. **Layer 1 (Short-Term Dialogue):** Turn-by-turn conversation history partitioned strictly by Telegram `chat_id` (`interactions` table).
+2. **Layer 2 (Semantic Vector Retrieval):** 768-dim semantic vector store (`semantic_vectors` table / in-memory store) backed by Google `text-embedding-004`. Enforces **tenant pre-filtering** (`docChat === targetChatId`); legacy vectors lacking chat ownership metadata are blocked from retrieval.
+3. **Layer 3 (Structured Knowledge Facts):** Key-value facts scoped per chat session (`[chat_id][category] key: value`) in the `facts` table. Updating a fact immediately filters stale vectors from memory, deletes them from Turso, and purges the embedding cache.
+4. **Layer 4 (Summaries):** Periodic conversation summaries in the `summaries` table partitioned by `chat_id`.
+5. **Graph-Augmented Retrieval (Relational Entity Triples):**
+   - **Methodology & Grounding:** Implements bounded 2-hop breadth-first search (BFS) over entity-relation-entity triples with strict chat-level partitioning (`chat_id`). It deliberately does not claim or use Microsoft GraphRAG hierarchical summarization or Leiden community clustering.
+   - **Schema:** Managed in [`src/memory/KnowledgeGraphManager.ts`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/src/memory/KnowledgeGraphManager.ts):
+     - `graph_entities`: `id TEXT PRIMARY KEY, chat_id TEXT, name TEXT, type TEXT, description TEXT, created_at DATETIME`
+     - `graph_triples`: `id TEXT PRIMARY KEY, chat_id TEXT, subject_id TEXT, subject_name TEXT, predicate TEXT, object_id TEXT, object_name TEXT, confidence REAL, created_at DATETIME`
+   - **Storage:** `addTriple(subject, predicate, object, { chatId })` normalizes slugs and upserts entities and directed triples with chat scoping and conflict resolution.
+   - **Retrieval:** `traverseSubGraph(seedNames, maxDepth = 2, chatId)` performs a bounded 2-hop BFS over incoming and outgoing edges filtered strictly by `chat_id`. Zero cross-chat relational leakage is enforced.
+   - **Context Formatting:** Formatted via `formatGraphContextForLLM()` as `[GRAPH-AUGMENTED RELATIONS (Bounded 2-Hop Traversal)]` and injected into `MemoryManager.getContext()` with a 6-second timeout safety guard.
 
 ### 3. Agent Communication Protocol (ACP) Worker Swarm
-Decomposes complex requests into structured sub-tasks executed by specialized worker agents:
-- **`ConversationSubAgent`:** Context-aware dialogue handler with educational fast-paths (eliminates unnecessary web searches for basic conceptual queries).
-- **`ResearchSubAgent`:** Grounded web search and knowledge synthesis using Tavily search and structured citation extraction.
-- **`CodingSubAgent`:** Multi-language code synthesis (TypeScript, JavaScript, Python) with AST syntax verification, disk verification, and security policy gates.
-- **`MemorySubAgent`:** Autonomous fact extraction and profile lifecycle management.
-- **`BrowserSubAgent`:** Headless page inspection and content extraction.
-- **`PlannerSubAgent`:** Decomposes complex user goals into dependency-ordered DAGs.
+The **Agent Communication Protocol (ACP)** defines the contract and lifecycle for structured task delegation between the planner and specialized worker sub-agents.
+
+#### Protocol Interfaces
+Defined in [`src/agents/types.ts`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/src/agents/types.ts):
+- **`ACPTask`**:
+  - `taskId`: Unique string identifier for the sub-task.
+  - `parentId`: Root correlation ID linking sub-tasks to the parent user request.
+  - `targetAgent`: Target worker (`'conversation' | 'research' | 'coding' | 'memory' | 'browser' | 'planner'`).
+  - `taskDescription`: Actionable instructions for the worker agent.
+  - `contextPayload`: Optional dictionary containing user prompt, file names, prior turn history, or prerequisite findings.
+  - `maxDepth`: Maximum recursion depth for task delegation.
+  - `dependsOn`: Array of prerequisite `taskId` strings that must complete before this task can execute.
+- **`ACPResult`**:
+  - `taskId`: Matches the originating task ID.
+  - `targetAgent`: Worker agent that executed the task.
+  - `status`: `'SUCCESS' | 'FAILED' | 'DELEGATED'`.
+  - `resultData`: Main synthesized response or markdown output.
+  - `toolName`: Name of the primary tool invoked (e.g. `write_sandbox_file`, `tavily_search`).
+  - `toolOutput`: Structured tool metadata and status flags.
+  - `verified`: Boolean indicating whether local/AST/execution verification passed.
+  - `verificationReason`: Detailed summary of verification outcome.
+  - `error`: Error message string if execution failed.
+  - `executionTimeMs`: Wall-clock execution time in milliseconds.
+
+#### Example ACP Task & Result
+*Example Request (`ACPTask`):*
+```json
+{
+  "taskId": "task_code_1794576339023",
+  "parentId": "root_1794576339000",
+  "targetAgent": "coding",
+  "taskDescription": "Write a python function to compute factorial and verify syntax",
+  "contextPayload": {
+    "originalPrompt": "Write a python function for factorial",
+    "fileName": "factorial.py"
+  },
+  "maxDepth": 1,
+  "dependsOn": []
+}
+```
+
+*Example Response (`ACPResult`):*
+```json
+{
+  "taskId": "task_code_1794576339023",
+  "targetAgent": "coding",
+  "status": "SUCCESS",
+  "resultData": "### 1. Generated Code (Python)\n```python\ndef factorial(n: int) -> int:\n    return 1 if n <= 1 else n * factorial(n - 1)\n```\n*Python Syntax Verified ✅*\n\n### 2. Saved File Status\n📁 **Sandbox File**: `src/sandbox/factorial.py` (215 bytes on disk) ✅\n\n### 3. Execution Status\n⚙️ **Execution Status**: BLOCKED BY SECURITY POLICY\n```\nSecurity Notice: Untrusted code execution is disabled in public production v1.0.0.\n```",
+  "toolName": "run_sandbox_code",
+  "toolOutput": { "executed": false, "blockedByPolicy": true },
+  "verified": false,
+  "verificationReason": "Python code verified and saved to sandbox; execution blocked by security policy",
+  "executionTimeMs": 2428
+}
+```
+
+#### Dependency Resolution & Topological Ordering
+In [`src/agents/SubAgentManager.ts`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/src/agents/SubAgentManager.ts#L86-L125), `delegateTasksWithDependencies(tasks)` handles complex workflows using iterative topological sorting:
+1. Maintains a map of `completedResults` and a list of `pendingTasks`.
+2. Identifies "ready" tasks whose prerequisite task IDs in `dependsOn` have all completed successfully.
+3. Injects findings from completed prerequisite tasks into the ready tasks' `contextPayload.prerequisiteFindings`.
+4. Dispatches ready tasks in parallel via `Promise.all()`.
+5. Iterates until all tasks complete. If an unresolvable cycle is detected, it runs remaining tasks with diagnostic warnings.
 
 ### 4. Sandbox Security & RESTRICTED GO Release Policy
-To prevent host resource compromise and remote code execution vulnerabilities in public multi-tenant environments:
+To prevent host resource compromise and remote code execution vulnerabilities in public multi-user environments:
 - **Default Policy (`ENABLE_SANDBOX_EXECUTION=false`):** Untrusted child-process execution is disabled by default in production.
-- **Fully Available Capabilities:** High-fidelity code generation, static AST syntax validation, safe disk file persistence, and verified file reporting remain 100% operational.
+- **Fully Available Capabilities:** High-fidelity code generation, static AST syntax validation (`ts.createSourceFile`), safe disk file persistence (`src/sandbox/`), and verified file reporting remain 100% operational.
 - **Honest Execution Reporting:** Transparently outputs:
   ```markdown
   ⚙️ **Execution Status**: BLOCKED BY SECURITY POLICY
@@ -60,7 +124,7 @@ To prevent host resource compromise and remote code execution vulnerabilities in
   ```text
   Security Notice: Untrusted code execution is disabled in public production v1.0.0. Code generation, static syntax analysis, and safe file creation remain fully available.
   ```
-- **Strict Verification Guarantee:** Never falsely claims code was executed unless child-process execution genuinely succeeded.
+- **Strict Verification Guarantee:** Never falsely claims code was executed unless child-process execution genuinely succeeded (`verified: false`).
 
 ---
 
@@ -75,25 +139,25 @@ To prevent host resource compromise and remote code execution vulnerabilities in
           ├──────────► Simple Educational / Conversational ──► [Direct Synthesis]
           │
           ▼
-   [MemoryManager.getContext(tenantId)]
-   ├── Layer 1: Tenant Dialogue Turns
-   ├── Layer 2: Scoped Vector Search (text-embedding-004 + Tenant Pre-filter)
-   ├── Layer 3: Scoped Structured Facts ([tenant_id][cat] key: val)
-   ├── Layer 4: Scoped Summaries
-   └── GraphRAG: Relational Sub-Graph Traversal
+   [MemoryManager.getContext(chatId)]
+   ├── Layer 1: Chat-Scoped Dialogue Turns (interactions table)
+   ├── Layer 2: Vector Search (text-embedding-004 + Tenant Pre-filter)
+   ├── Layer 3: Chat-Scoped Structured Facts ([chat_id][cat] key: val)
+   ├── Layer 4: Chat-Scoped Summaries
+   └── Graph-Augmented Retrieval: Chat-Isolated Bounded 2-Hop Traversal
           │
           ▼
    [Intent Classifier & Planner]
           │
           ▼
-   [SubAgentManager Worker Dispatch]
+   [SubAgentManager Worker Dispatch (ACP Protocol)]
    ├── ConversationSubAgent
    ├── ResearchSubAgent (Tavily Grounding)
    ├── CodingSubAgent (AST Verification + Policy Gate)
-   └── PlannerSubAgent (Multi-Wave DAG Execution)
+   └── PlannerSubAgent (Topological DAG Execution)
           │
           ▼
-   [ModelRouter (Groq ──► Gemini 2.5 Flash Fallback)]
+   [ModelRouter (Groq Fast: openai/gpt-oss-20b ──► Gemini Flash: gemini-3.5-flash-lite Fallback)]
           │
           ▼
    [Verification Layer & Tool Honesty Guard]
@@ -110,12 +174,12 @@ To prevent host resource compromise and remote code execution vulnerabilities in
 | :--- | :--- |
 | **Language & Runtime** | Node.js (v22.12+), TypeScript (v5.6) |
 | **Web Server & Routing** | Express.js, Telegraf 4.x (Telegram Bot API) |
-| **AI Providers** | Groq SDK (`llama3-8b-8192`), Google Gemini (`gemini-2.5-flash`), Google Embeddings (`text-embedding-004`) |
+| **AI Providers** | Groq SDK (default: `openai/gpt-oss-20b`), Google Gemini (default: `gemini-3.5-flash-lite`), Google Embeddings (`text-embedding-004`) |
 | **Database & Persistence** | Turso Cloud SQLite (`@libsql/client` / HTTP Pipeline), SQLite3 local fallback |
 | **Search & Grounding** | Tavily Search API, Cheerio web scraping |
 | **Dashboard & UI** | React 19, Vite, TailwindCSS, Server-Sent Events (SSE) |
-| **Testing & CI** | Jest, TypeScript AST parser (`ts.createSourceFile`), Custom Security Regression Suite |
-| **Cloud Deployment** | Render Web Service (`https://openclaw-echo.onrender.com`), Docker, PM2 |
+| **Testing & CI** | Jest, TypeScript AST parser (`ts.createSourceFile`), Security & Chat Isolation Regression Suite |
+| **Deployment** | Render Web Service (`https://openclaw-echo.onrender.com`), Docker, PM2 |
 
 ---
 
@@ -128,12 +192,17 @@ OpenClaw Echo
 ├── render.yaml               # Render Cloud deployment blueprint
 ├── package.json              # Project scripts and dependencies
 ├── tsconfig.json             # TypeScript compiler configuration
-├── test_security_isolation_regression.ts # 9-point security regression suite
+├── test_security_isolation_regression.ts # 10-point security regression suite
+├── docs/                     # Technical verification, evaluations, and claim mapping
+│   ├── v1.0.0-verification.md # Exhaustive claim verification report
+│   ├── evaluation.md         # Reproducible empirical evaluation benchmarks
+│   ├── evaluation_results.json # Raw benchmark metric output dataset
+│   └── paper-claim-mapping.md# Line-by-line academic paper claim alignment
 ├── src/
 │   ├── index.ts              # Server bootstrap and startup validation
 │   ├── agents/               # Sub-agent ACP orchestrator and workers
 │   │   ├── SubAgentManager.ts
-│   │   ├── types.ts
+│   │   ├── types.ts          # ACPTask and ACPResult interfaces
 │   │   └── workers/          # Conversation, Coding, Research, Memory, Planner workers
 │   ├── core/                 # Router, planner, verifiers, recovery, auth, storage
 │   │   ├── router.ts         # Multi-provider waterfall router
@@ -145,7 +214,7 @@ OpenClaw Echo
 │   ├── memory/               # 4-Layer memory engine and Turso database adapter
 │   │   ├── manager.ts        # MemoryManager orchestration
 │   │   ├── dbAdapter.ts      # Turso Cloud HTTP Pipeline database adapter
-│   │   └── graphEngine.ts    # GraphRAG extraction and search
+│   │   └── KnowledgeGraphManager.ts # Graph-augmented retrieval 2-hop BFS & triples
 │   ├── sandbox/              # Isolated directory for code generation and verification
 │   └── skills/               # Tool registry (registry.ts) and 25 tools (tools.ts)
 ```
@@ -158,7 +227,7 @@ OpenClaw Echo
 - **Node.js** >= 22.12.0
 - **Telegram Bot Token** (via [@BotFather](https://t.me/botfather))
 - **Google AI Studio API Key** (Gemini & Embeddings)
-- **Groq API Key** (Llama 3 8B)
+- **Groq API Key** (openai/gpt-oss-20b default)
 - **Turso Database URL & Auth Token** (Optional for cloud memory; defaults to local SQLite)
 
 ### 2. Installation
@@ -220,15 +289,15 @@ npx tsc --noEmit
 # 2. Run Jest Core Test Suites
 npm test
 
-# 3. Run Security Isolation & Policy Regression Suite
+# 3. Run Security & Chat Isolation Regression Suite
 npx ts-node test_security_isolation_regression.ts
 ```
 
 ### Verified Test Suite Results:
 - **Jest Unit & Integration:** 10/10 tests passed (100%).
-- **Security Regression Suite:** 9/9 tests passed (100%):
-  1. *Layer 1 & Layer 3 Strict Tenant Isolation* (User A vs User B) -> **PASS**
-  2. *Layer 2 Semantic Vector Search Tenant Isolation* -> **PASS**
+- **Security & Chat Isolation Regression Suite:** 10/10 tests passed (100%):
+  1. *Layer 1 & Layer 3 Strict Chat-Scoped Isolation* (User A vs User B) -> **PASS**
+  2. *Layer 2 Semantic Vector Search Chat Isolation* -> **PASS**
   3. *Layer 4 Summaries Isolation* -> **PASS**
   4. *Full MemoryManager.getContext Zero-Leakage* -> **PASS**
   5. *Stale Vector Invalidation on Fact Update* -> **PASS**
@@ -236,6 +305,7 @@ npx ts-node test_security_isolation_regression.ts
   7. *runSandboxCodeTool Normalization* -> **PASS**
   8. *CodingSubAgent E2E Creation & Verification* -> **PASS**
   9. *CodingSubAgent BLOCKED BY SECURITY POLICY Honest Reporting* -> **PASS**
+  10. *Graph-Augmented Retrieval Zero Cross-Chat Leakage* -> **PASS**
 
 ---
 
@@ -254,8 +324,14 @@ npx ts-node test_security_isolation_regression.ts
 ## 🔒 Security & Privacy
 
 - **Zero Secrets in Repository:** Strict `.gitignore` rules prevent staging or committing `.env`, `*.env`, database binaries, or private logs.
-- **Tenant Isolation:** Enforced at query and storage boundaries across all memory layers.
+- **Chat-Scoped Isolation:** Enforced at query and storage boundaries across dialogue turns, vectors, facts, and summaries.
 - **Sandboxed Execution:** Untrusted code execution is disabled by default in public instances. Code generation and syntax analysis remain safe and deterministic.
+
+---
+
+## 📋 Evaluation & Verification Notice
+
+Every listed capability is supported by source-code inspection and an associated test, live endpoint check, or configuration validation. Deployment stability, long-term uptime, security hardening, and reproducible performance evaluation require continued monitoring and external verification.
 
 ---
 

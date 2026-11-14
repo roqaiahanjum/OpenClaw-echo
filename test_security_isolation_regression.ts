@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import * as fs from 'fs/promises';
 import { MemoryManager } from './src/memory/manager';
+import { KnowledgeGraphManager } from './src/memory/KnowledgeGraphManager';
 import { SkillRegistry } from './src/skills/registry';
 import { SubAgentManager } from './src/agents/SubAgentManager';
 import { writeSandboxFileTool, runSandboxCodeTool } from './src/skills/tools';
@@ -204,6 +205,31 @@ async function runSecurityIsolationTests() {
         verifiedIsFalse,
         "CodingSubAgent properly reports BLOCKED BY SECURITY POLICY without claiming execution",
         `Header: ${hasBlockedHeader}, Notice: ${hasSecurityNotice}, NotExecuted: ${doesNotClaimExecuted}, VerifiedFalse: ${verifiedIsFalse}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 10: Graph-Augmented Retrieval Cross-Chat Isolation
+    // -------------------------------------------------------------------------
+    console.log("\n--- TEST 10: Graph-Augmented Retrieval Cross-Chat Isolation ---");
+    const kg = KnowledgeGraphManager.getInstance();
+    const chatAlpha = `chat_alpha_${Date.now()}`;
+    const chatBeta = `chat_beta_${Date.now()}`;
+
+    // Alice stores a private relationship under chatAlpha
+    await kg.addTriple("ProjectTitan", "USES_SECRET_FRAMEWORK", "QuantumShieldV1", { chatId: chatAlpha });
+
+    // Bob attempts to traverse using the same seed entities under chatBeta
+    const bobTraversal = await kg.traverseSubGraph(["ProjectTitan", "QuantumShieldV1"], 2, chatBeta);
+    const aliceTraversal = await kg.traverseSubGraph(["ProjectTitan"], 2, chatAlpha);
+
+    const bobHasZeroTriples = bobTraversal.triples.length === 0;
+    const bobHasZeroEntities = bobTraversal.visitedEntities.length === 0;
+    const aliceHasTitan = aliceTraversal.triples.some(t => t.subject_name === "ProjectTitan" && t.object_name === "QuantumShieldV1");
+
+    assert(
+        bobHasZeroTriples && bobHasZeroEntities && aliceHasTitan,
+        "Graph-Augmented Retrieval Zero Cross-Chat Leakage",
+        `Bob Triples: ${bobTraversal.triples.length}, Bob Entities: ${bobTraversal.visitedEntities.length}, Alice Has Titan: ${aliceHasTitan}`
     );
 
     // Cleanup generated test files

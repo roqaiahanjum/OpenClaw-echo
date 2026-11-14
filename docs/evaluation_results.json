@@ -1,0 +1,192 @@
+{
+  "timestamp": "2026-11-14T04:28:38.815Z",
+  "environment": {
+    "nodeVersion": "v24.15.0",
+    "platform": "win32",
+    "databaseDriver": "turso"
+  },
+  "benchmarks": {
+    "taskCompletion": {
+      "rate": 100,
+      "completed": 10,
+      "total": 10
+    },
+    "e2eLatency": {
+      "samplesMs": [
+        406.2274999999936,
+        532.2846999999892,
+        562.7103999999963,
+        588.8643000000011,
+        591.3925000000017
+      ],
+      "meanMs": 536.2958799999964,
+      "p95Ms": 591.3925000000017
+    },
+    "failover": {
+      "successRate": 100,
+      "meanLatencyMs": 520.8209666666711
+    },
+    "memoryAccuracy": {
+      "accuracy": 100,
+      "matched": 4,
+      "total": 4
+    },
+    "graphAccuracy": {
+      "accuracy": 100,
+      "count": 2
+    },
+    "errorRecovery": {
+      "rate": 100,
+      "total": 3
+    },
+    "webhookLatency": {
+      "samplesMs": [
+        214.74150000000373,
+        139.45100000000093,
+        163.33050000001094
+      ],
+      "meanMs": 172.50766666667187
+    }
+  },
+  "summary": [
+    {
+      "metric": "Task Completion Rate",
+      "domain": "Autonomous Execution",
+      "sampleSize": 10,
+      "targetThreshold": "> 90.0%",
+      "measuredValue": "100.0% (10/10)",
+      "status": "PASSED",
+      "rawDetails": {
+        "tasksCompleted": 10,
+        "total": 10,
+        "latencies": [
+          1134.1370000000024,
+          917.3920000000071,
+          21.669999999998254,
+          6.323600000003353,
+          2501.6089000000065,
+          538.698000000004,
+          1025.614499999996,
+          922.2118999999948,
+          2819.8464000000095,
+          0.006600000007892959
+        ]
+      }
+    },
+    {
+      "metric": "End-to-End LLM Latency",
+      "domain": "Inference & Routing",
+      "sampleSize": 5,
+      "targetThreshold": "< 2,000ms",
+      "measuredValue": "536.3ms (P95: 591.4ms)",
+      "status": "PASSED",
+      "rawDetails": {
+        "samplesMs": [
+          406.2274999999936,
+          532.2846999999892,
+          562.7103999999963,
+          588.8643000000011,
+          591.3925000000017
+        ],
+        "mean": 536.2958799999964,
+        "p95": 591.3925000000017
+      }
+    },
+    {
+      "metric": "Groq-to-Gemini Failover Rate",
+      "domain": "Fault Resilience",
+      "sampleSize": 3,
+      "targetThreshold": "> 95.0%",
+      "measuredValue": "100.0% (Switchover: 520.8ms)",
+      "status": "PASSED",
+      "rawDetails": {
+        "trials": 3,
+        "succeeded": 3,
+        "latencies": [
+          643.7005000000063,
+          394.4181000000099,
+          524.344299999997
+        ]
+      }
+    },
+    {
+      "metric": "Memory Retrieval Accuracy",
+      "domain": "4-Layer Memory Core",
+      "sampleSize": 4,
+      "targetThreshold": "> 90.0%",
+      "measuredValue": "100.0% (4/4)",
+      "status": "PASSED",
+      "rawDetails": {
+        "stored": [
+          {
+            "cat": "project",
+            "key": "codename",
+            "val": "AlphaPhoenix"
+          },
+          {
+            "cat": "user",
+            "key": "role",
+            "val": "ChiefArchitect"
+          },
+          {
+            "cat": "pref",
+            "key": "editor",
+            "val": "Neovim"
+          },
+          {
+            "cat": "deploy",
+            "key": "cluster",
+            "val": "TursoFrankfurt"
+          }
+        ],
+        "retrievedCount": 4,
+        "matched": 4
+      }
+    },
+    {
+      "metric": "Graph Retrieval Accuracy (2-Hop)",
+      "domain": "Graph-Augmented Retrieval",
+      "sampleSize": 2,
+      "targetThreshold": "> 85.0%",
+      "measuredValue": "100.0% (2/2 triples resolved)",
+      "status": "PASSED",
+      "rawDetails": {
+        "triplesRetrieved": 2,
+        "hasTriple1": true,
+        "hasTriple2": true
+      }
+    },
+    {
+      "metric": "Error Recovery Success Rate",
+      "domain": "Exception Handling",
+      "sampleSize": 3,
+      "targetThreshold": "> 95.0%",
+      "measuredValue": "100.0% (3/3)",
+      "status": "PASSED",
+      "rawDetails": {
+        "errorScenarios": [
+          "Empty user message",
+          "Non-existent tool parameter",
+          "Non-existent graph seed"
+        ],
+        "recovered": 3
+      }
+    },
+    {
+      "metric": "Telegram Webhook / Health Probe Latency",
+      "domain": "Telegram SLA Guard",
+      "sampleSize": 3,
+      "targetThreshold": "< 3,500ms SLA",
+      "measuredValue": "172.5ms (Mean)",
+      "status": "PASSED",
+      "rawDetails": {
+        "samplesMs": [
+          214.74150000000373,
+          139.45100000000093,
+          163.33050000001094
+        ],
+        "meanMs": 172.50766666667187
+      }
+    }
+  ]
+}

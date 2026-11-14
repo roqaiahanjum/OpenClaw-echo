@@ -1046,7 +1046,7 @@ export class MemoryManager {
                 this.executeLayerWithTimeout("Layer 2 (Vector Search)", () => this.getSemanticContext(userInput, chatId), ""),
                 this.executeLayerWithTimeout("Layer 3 (Knowledge Facts)", () => this.getAllFacts(chatId), []),
                 this.executeLayerWithTimeout("Layer 4 (Summaries)", () => this.getRelevantSummaries(chatId), []),
-                this.executeLayerWithTimeout("GraphRAG", () => kg.traverseSubGraph(seedKeywords, 2), { seedEntities: [], visitedEntities: [], triples: [] })
+                this.executeLayerWithTimeout("GraphRAG", () => kg.traverseSubGraph(seedKeywords, 2, chatId), { seedEntities: [], visitedEntities: [], triples: [] })
             ]);
 
             const perLayerLog = `Layer 1 (Recent History): ${l1.durationMs}ms | Layer 2 (Vector Search): ${l2.durationMs}ms | Layer 3 (Knowledge Facts): ${l3.durationMs}ms | Layer 4 (Summaries): ${l4.durationMs}ms | GraphRAG: ${lKg.durationMs}ms`;
@@ -1087,7 +1087,7 @@ export class MemoryManager {
             }
 
             if (graphText && graphText.trim()) {
-                sections.push(`=== KNOWLEDGE GRAPH CONNECTIONS (GraphRAG) ===\n${graphText.trim()}`);
+                sections.push(`=== GRAPH-AUGMENTED RELATIONS (Bounded 2-Hop Traversal) ===\n${graphText.trim()}`);
             }
 
             if (summariesText.trim()) {
