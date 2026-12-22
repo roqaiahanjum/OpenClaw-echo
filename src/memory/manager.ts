@@ -596,7 +596,10 @@ export class MemoryManager {
 
     // --- MEMORY SEARCH ENGINE ---
 
-    public async searchMemory(query: string, chatId: string = "default"): Promise<string> {
+    public async searchMemory(query: string, chatId: string): Promise<string> {
+        if (!chatId || !String(chatId).trim()) {
+            return "";
+        }
         await this.initialize().catch(() => { });
         const results: string[] = [];
         const lowerQ = query.toLowerCase().trim();

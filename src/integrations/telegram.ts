@@ -569,7 +569,11 @@ Context: ${context}`;
                         const toolStart = Date.now();
                         let output: string;
                         try {
-                            output = String(await tool.invoke(toolCall.args));
+                            const safeArgs = { ...(toolCall.args || {}) };
+                            if (toolCall.name === "search_memory" || "chatId" in safeArgs) {
+                                safeArgs.chatId = chatId ? String(chatId) : undefined;
+                            }
+                            output = String(await tool.invoke(safeArgs));
                         } catch (toolErr: any) {
                             output = `Error executing tool '${toolCall.name}': ${toolErr.message || toolErr}`;
                             console.error(`[Tool Error] Failed to execute ${toolCall.name}:`, toolErr);
@@ -621,7 +625,10 @@ Context: ${context}`;
 
                                 if ((recovery.strategy === "modify_args" || recovery.strategy === "alternative_tool" || recovery.strategy === "retry_same")) {
                                     const targetToolName = recovery.newToolName || toolCall.name;
-                                    const targetArgs = recovery.newArgs || toolCall.args;
+                                    const targetArgs = { ...(recovery.newArgs || toolCall.args || {}) };
+                                    if (targetToolName === "search_memory" || "chatId" in targetArgs) {
+                                        targetArgs.chatId = chatId ? String(chatId) : undefined;
+                                    }
                                     const recoveryTool = SkillRegistry.getToolByName(targetToolName);
 
                                     if (recoveryTool) {

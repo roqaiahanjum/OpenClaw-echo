@@ -856,18 +856,22 @@ export const ingestToLongTermMemoryTool = tool(
 
 export const searchMemoryTool = tool(
     async ({ query, chatId }: { query: string, chatId?: string }) => {
+        const scopedChatId = typeof chatId === "string" ? chatId.trim() : "";
+        if (!scopedChatId) {
+            return "Memory search refused: no chat scope was provided by the server.";
+        }
         try {
-            return await memory.searchMemory(query, chatId || "default");
+            return await memory.searchMemory(query, scopedChatId);
         } catch (error: any) {
             return `Error searching memory: ${error.message}`;
         }
     },
     {
         name: "search_memory",
-        description: "Searches long-term memory across facts, history, and vectors.",
+        description: "Searches long-term memory across facts, history, and vectors for the current chat only.",
         schema: z.object({
             query: z.string().describe("Search query string"),
-            chatId: z.string().optional().describe("Optional user or chat ID for scoped memory search")
+            chatId: z.string().optional().describe("Set by the server; model-supplied values are ignored")
         })
     }
 );
