@@ -276,22 +276,31 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
         const tStart = Date.now();
         DashboardLogger.log(`[Flow] Step 2: Retrieving context across 4 memory layers...`);
         let context = "";
-        const tMemStart = Date.now();
-        try {
-            context = await memory.getContext(input, chatId?.toString() || 'default', parentSignal);
-        } catch (e: any) {
-            context = "No previous context available.";
+        const chatScope = chatId?.toString() || 'default';
+        const recentHistoryRows = await memory.getRecentTurns(chatScope, 5).catch(() => []);
+        const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
+        const localIntent = classifyUserIntent(input, recentDialogueTurns);
+        const skipMemory = localIntent.intent === "CONVERSATION" && localIntent.confidence >= 0.95;
+
+        if (skipMemory) {
+            context = "";
+            DashboardLogger.log(`[Gate] Skipping memory retrieval: ${localIntent.reason}`);
+        } else {
+            const tMemStart = Date.now();
+            try {
+                context = await memory.getContext(input, chatScope, parentSignal);
+            } catch (e: any) {
+                context = "No previous context available.";
+            }
+            const tMemEnd = Date.now();
+            DashboardLogger.log(`[Memory] Retrieval: ${tMemEnd - tMemStart}ms`);
         }
-        const tMemEnd = Date.now();
-        DashboardLogger.log(`[Memory] Retrieval: ${tMemEnd - tMemStart}ms`);
 
         if (parentSignal?.aborted) {
             throw new Error("FLOW_ABORTED");
         }
 
         // ◄── STEP 3: INTENT CLASSIFICATION & MANDATORY AGENT ROUTING ──►
-        const recentHistoryRows = await memory.getRecentTurns(chatId?.toString() || 'default', 5).catch(() => []);
-        const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
         const dialogueHistoryFormatted = recentDialogueTurns.length > 0
             ? recentDialogueTurns.map(t => `User: ${t.user}\nAssistant: ${t.bot}`).join("\n\n")
             : "";
