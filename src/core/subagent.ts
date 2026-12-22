@@ -14,7 +14,7 @@ export interface SubAgentResult {
 export class SubAgentRunner {
     private static subAgentCounter = 0;
 
-    public static async run(subTaskGoal: string): Promise<SubAgentResult> {
+    public static async run(subTaskGoal: string, chatId: string): Promise<SubAgentResult> {
         const agentId = `SubAgent_${++SubAgentRunner.subAgentCounter}_${Date.now().toString(36).substring(4)}`;
         console.log(`[SubAgent] 🤖 Instantiating child sub-agent context: ${agentId} for goal: "${subTaskGoal}"`);
 
@@ -62,7 +62,11 @@ Output a concise summary when task completes.`;
 
                     if (toolObj) {
                         try {
-                            toolOutput = await toolObj.invoke(toolArgs);
+                            const safeArgs = { ...(toolArgs || {}) };
+                            if (toolName === "search_memory" || toolName === "delegate_task" || "chatId" in safeArgs) {
+                                safeArgs.chatId = String(chatId);
+                            }
+                            toolOutput = await toolObj.invoke(safeArgs);
                             scratchpad.push(`[Output] Tool '${toolName}' succeeded: ${String(toolOutput).substring(0, 150)}`);
                         } catch (tErr: any) {
                             toolOutput = `Tool execution error: ${tErr.message}`;

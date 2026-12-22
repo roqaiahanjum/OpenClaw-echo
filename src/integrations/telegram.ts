@@ -78,6 +78,7 @@ app.use(express.static(dashboardPath));
 
 const PORT = parseInt(process.env.PORT || "3005");
 const WEBHOOK_PATH = "/api/webhook";
+const CHAT_SCOPED_TOOLS = new Set(["search_memory", "delegate_task"]);
 
 let activePersonality: PersonalityMode = "standard";
 let isBotRunning = false;
@@ -579,7 +580,7 @@ Context: ${context}`;
                         let output: string;
                         try {
                             const safeArgs = { ...(toolCall.args || {}) };
-                            if (toolCall.name === "search_memory" || "chatId" in safeArgs) {
+                            if (CHAT_SCOPED_TOOLS.has(toolCall.name) || "chatId" in safeArgs) {
                                 safeArgs.chatId = chatId ? String(chatId) : undefined;
                             }
                             output = String(await tool.invoke(safeArgs));
@@ -635,7 +636,7 @@ Context: ${context}`;
                                 if ((recovery.strategy === "modify_args" || recovery.strategy === "alternative_tool" || recovery.strategy === "retry_same")) {
                                     const targetToolName = recovery.newToolName || toolCall.name;
                                     const targetArgs = { ...(recovery.newArgs || toolCall.args || {}) };
-                                    if (targetToolName === "search_memory" || "chatId" in targetArgs) {
+                                    if (CHAT_SCOPED_TOOLS.has(targetToolName) || "chatId" in targetArgs) {
                                         targetArgs.chatId = chatId ? String(chatId) : undefined;
                                     }
                                     const recoveryTool = SkillRegistry.getToolByName(targetToolName);

@@ -1333,9 +1333,13 @@ export const scrapeWebsiteTool = tool(
 );
 
 export const delegateTaskTool = tool(
-    async ({ role, task }: { role: string, task: string }) => {
+    async ({ role, task, chatId }: { role: string, task: string, chatId?: string }) => {
+        const scopedChatId = typeof chatId === "string" ? chatId.trim() : "";
+        if (!scopedChatId) {
+            return "Task delegation refused: no chat scope was provided by the server.";
+        }
         try {
-            const result = await SubAgentRunner.run(`[Role: ${role}] ${task}`);
+            const result = await SubAgentRunner.run(`[Role: ${role}] ${task}`, scopedChatId);
             return `SubAgent Execution Result (${result.status}):\nSummary: ${result.summary}\n\nScratchpad Log:\n${result.scratchpad.join("\n")}`;
         } catch (error: any) {
             console.error("[SubAgent] Delegation failed:", error);
@@ -1344,10 +1348,11 @@ export const delegateTaskTool = tool(
     },
     {
         name: "delegate_task",
-        description: "Assigns a sub-task goal to an isolated child SubAgent runner. The SubAgent executes up to 3 tool steps with a clean scratchpad and returns a summary report.",
+        description: "Assigns a sub-task goal to an isolated child SubAgent runner for the current chat only. The SubAgent executes up to 3 tool steps with a clean scratchpad and returns a summary report.",
         schema: z.object({
             role: z.enum(["Researcher", "Coder", "Analyst", "Writer", "QA_Engineer"]).describe("The specialized persona of the Sub-Agent"),
-            task: z.string().describe("Detailed prompt/task description for the Sub-Agent to execute")
+            task: z.string().describe("Detailed prompt/task description for the Sub-Agent to execute"),
+            chatId: z.string().optional().describe("Set by the server; must not be supplied by the model")
         })
     }
 );
