@@ -30,14 +30,14 @@ OpenClaw Echo features a multi-provider model routing waterfall (Groq Fast prima
 
 ### 1. Multi-Provider Waterfall Router
 - **Primary Fast Engine:** Routes requests through **Groq Fast (`openai/gpt-oss-20b`)** for sub-second classification, extraction, and code generation.
-- **Failover Cascade:** Automatically cascades to **Google Gemini Flash (`gemini-3.5-flash-lite`)** upon rate limits (`HTTP 429`), network timeouts, or provider connection drops.
+- **Failover Cascade:** Automatically cascades to **Google Gemini Flash (`gemini-3.5-flash-lite`)** upon rate limits (`HTTP 429`), network timeouts, or provider connection drops, and then to **Groq Backup (`openai/gpt-oss-120b`)** if needed.
 - **Circuit Breakers:** Features independent 5-minute cooldown timers per provider with exponential backoff and jitter.
 
 ### 2. 4-Layer Chat-Scoped Memory Isolation + Graph-Augmented Retrieval
 Durable, isolated persistent storage powered by **Turso Cloud SQLite** (native HTTP Pipeline REST protocol) with local SQLite fallback:
 1. **Layer 1 (Short-Term Dialogue):** Turn-by-turn conversation history partitioned strictly by Telegram `chat_id` (`interactions` table).
-2. **Layer 2 (Semantic Vector Retrieval):** 768-dim semantic vector store (`semantic_vectors` table / in-memory store) backed by Google `text-embedding-004`. Enforces **tenant pre-filtering** (`docChat === targetChatId`); legacy vectors lacking chat ownership metadata are blocked from retrieval.
-3. **Layer 3 (Structured Knowledge Facts):** Key-value facts scoped per chat session (`[chat_id][category] key: value`) in the `facts` table. Updating a fact immediately filters stale vectors from memory, deletes them from Turso, and purges the embedding cache.
+2. **Layer 2 (Semantic Vector Retrieval):** Paginated semantic vector store (`semantic_vectors` table, with `semantic_core.json` local fallback). Enforces `chat_id` filtering (`docChat === targetChatId`); reference documents marked `isDoc=true` are the only intended cross-chat exception.
+3. **Layer 3 (Structured Knowledge Facts):** Key-value facts scoped per chat session (`[chat_id][category] key: value`) in the `knowledge` table (`UNIQUE(chat_id, key)`). Updating a fact immediately filters stale vectors from memory, deletes them from Turso, and purges the embedding cache.
 4. **Layer 4 (Summaries):** Periodic conversation summaries in the `summaries` table partitioned by `chat_id`.
 5. **Graph-Augmented Retrieval (Relational Entity Triples):**
    - **Methodology & Grounding:** Implements bounded 2-hop breadth-first search (BFS) over entity-relation-entity triples with strict chat-level partitioning (`chat_id`). It deliberately does not claim or use Microsoft GraphRAG hierarchical summarization or Leiden community clustering.
@@ -154,6 +154,8 @@ To prevent host resource compromise and remote code execution vulnerabilities in
    ├── ConversationSubAgent
    ├── ResearchSubAgent (Tavily Grounding)
    ├── CodingSubAgent (AST Verification + Policy Gate)
+   ├── MemorySubAgent
+   ├── BrowserSubAgent (HTTP + Cheerio Parsing)
    └── PlannerSubAgent (Topological DAG Execution)
           │
           ▼
@@ -174,7 +176,7 @@ To prevent host resource compromise and remote code execution vulnerabilities in
 | :--- | :--- |
 | **Language & Runtime** | Node.js (v22.12+), TypeScript (v5.6) |
 | **Web Server & Routing** | Express.js, Telegraf 4.x (Telegram Bot API) |
-| **AI Providers** | Groq SDK (default: `openai/gpt-oss-20b`), Google Gemini (default: `gemini-3.5-flash-lite`), Google Embeddings (`text-embedding-004`) |
+| **AI Providers** | Groq SDK (primary: `openai/gpt-oss-20b`, backup: `openai/gpt-oss-120b`), Google Gemini (failover: `gemini-3.5-flash-lite`) |
 | **Database & Persistence** | Turso Cloud SQLite (`@libsql/client` / HTTP Pipeline), SQLite3 local fallback |
 | **Search & Grounding** | Tavily Search API, Cheerio web scraping |
 | **Dashboard & UI** | React 19, Vite, TailwindCSS, Server-Sent Events (SSE) |
@@ -294,18 +296,10 @@ npx ts-node test_security_isolation_regression.ts
 ```
 
 ### Verified Test Suite Results:
-- **Jest Unit & Integration:** 10/10 tests passed (100%).
-- **Security & Chat Isolation Regression Suite:** 10/10 tests passed (100%):
-  1. *Layer 1 & Layer 3 Strict Chat-Scoped Isolation* (User A vs User B) -> **PASS**
-  2. *Layer 2 Semantic Vector Search Chat Isolation* -> **PASS**
-  3. *Layer 4 Summaries Isolation* -> **PASS**
-  4. *Full MemoryManager.getContext Zero-Leakage* -> **PASS**
-  5. *Stale Vector Invalidation on Fact Update* -> **PASS**
-  6. *Tool Contract Normalization (`fileName` / `filename`)* -> **PASS**
-  7. *runSandboxCodeTool Normalization* -> **PASS**
-  8. *CodingSubAgent E2E Creation & Verification* -> **PASS**
-  9. *CodingSubAgent BLOCKED BY SECURITY POLICY Honest Reporting* -> **PASS**
-  10. *Graph-Augmented Retrieval Zero Cross-Chat Leakage* -> **PASS**
+- **TypeScript Check (`npx tsc --noEmit`):** Passed (exit code `0`).
+- **Jest Unit & Integration (`npm test -- --runInBand`):** **4/4 suites and 23/23 tests passed** (`telegram.test.ts`, `auth.test.ts`, `dbAdapterTransaction.test.ts`, `memoryHealthAndVectors.test.ts`, including simulated Turso page-2 timeout fallback).
+- **System-Wide Evaluation (`eval_run.log` & `eval_results.json`):** **58 of 60 evaluated tests passed (96.67%)**, **2 failed** (`C1-T8` topic switch contamination, `C3-T6` hallucinated fictitious Nobel laureate), and **4 skipped** by the sandbox safety policy (64 total scenarios).
+- **Security & Chat Isolation Regression Suite (`test_security_isolation_regression.ts`):** 10/10 checks covering chat-scoped isolation, stale vector invalidation, tool normalization, coding policy reporting, and graph isolation.
 
 ---
 
