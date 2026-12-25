@@ -68,7 +68,7 @@ function sanitizeToolSchema(tool: any): any {
 export interface ProviderCandidate {
     id: string;
     name: string;
-    provider: "gemini" | "groq";
+    provider: "gemini" | "groq" | "ollama";
     modelName: string;
 }
 
@@ -89,11 +89,15 @@ const cleanModelName = (name: string | undefined, defaultName: string) => {
     return cleaned;
 };
 
+const getOllamaBaseUrl = () => (process.env.OLLAMA_BASE_URL || "http://localhost:11434").replace(/\/+$/, "");
+const getOllamaModel = () => (process.env.OLLAMA_MODEL || "llama3:latest").replace(/^["']|["']$/g, "").trim();
+
 const WATERFALL_PROVIDERS: ProviderCandidate[] = [
     { id: "groq-fast", name: "Groq Fast", provider: "groq", modelName: cleanModelName(process.env.GROQ_MODEL, "openai/gpt-oss-20b") },
     { id: "gemini-flash", name: "Gemini Flash", provider: "gemini", modelName: cleanModelName(process.env.GEMINI_MODEL, "gemini-3.5-flash-lite") },
     { id: "groq-backup", name: "Groq Backup", provider: "groq", modelName: "openai/gpt-oss-120b" },
-    { id: "gemini-fallback", name: "Gemini 3.5 Flash Lite Backup", provider: "gemini", modelName: "gemini-3.5-flash-lite" }
+    { id: "gemini-fallback", name: "Gemini 3.5 Flash Lite Backup", provider: "gemini", modelName: "gemini-3.5-flash-lite" },
+    { id: "ollama-local", name: "Ollama Local", provider: "ollama", modelName: getOllamaModel() }
 ];
 
 function translateMessagesToGroq(messages: any[]): Array<{ role: string; content: string }> {
@@ -201,7 +205,7 @@ export class ModelRouter {
     }
 
     private constructor() {
-        console.log("[Router] Service initialized (Gemini + Groq Multi-Provider Waterfall Engine).");
+        console.log("[Router] Service initialized (Gemini + Groq + Ollama Local Fallback Waterfall Engine).");
 
         const apiKey =
             process.env.GOOGLE_API_KEY ||
@@ -268,9 +272,8 @@ export class ModelRouter {
     }
 
     public isInFallbackMode(): boolean {
-        const standardCandidates = ["groq-fast", "gemini-flash", "groq-backup", "gemini-fallback"];
-        const activeStandard = standardCandidates.filter(id => WATERFALL_PROVIDERS.some(p => p.id === id));
-        return activeStandard.length > 0 && activeStandard.every(id => this.isModelInCooldown(id));
+        const allCandidates = WATERFALL_PROVIDERS.map(p => p.id);
+        return allCandidates.length > 0 && allCandidates.every(id => this.isModelInCooldown(id));
     }
 
     public resetCircuitBreaker(): void {
@@ -471,6 +474,68 @@ export class ModelRouter {
                 content: textOutput,
                 tool_calls: toolCalls
             });
+        } else if (candidate.provider === "ollama") {
+            const formattedMessages = translateMessagesToGroq(messages);
+            let perProviderTimeoutMs = Number(process.env.OLLAMA_TIMEOUT_MS) || 120000;
+            if (options?.perProviderTimeoutMap?.[candidate.id]) {
+                perProviderTimeoutMs = options.perProviderTimeoutMap[candidate.id];
+            } else if (options?.providerTimeoutMs) {
+                perProviderTimeoutMs = options.providerTimeoutMs;
+            }
+
+            let timer: NodeJS.Timeout;
+            const timeoutPromise = new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    controller.abort();
+                    reject(new Error(`ProviderTimeoutError: Ollama (${candidate.modelName}) request timed out after ${perProviderTimeoutMs}ms`));
+                }, perProviderTimeoutMs);
+            });
+
+            if (options?.reqId) {
+                console.log(`[DIAG:${options.reqId}] 6. LLM request started (Provider: ollama, Model: ${candidate.modelName})`);
+            }
+
+            try {
+                const ollamaBaseUrl = getOllamaBaseUrl();
+                const ollamaModel = getOllamaModel();
+                const fetchPromise = fetch(`${ollamaBaseUrl}/api/chat`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        model: ollamaModel,
+                        messages: formattedMessages,
+                        stream: false,
+                        keep_alive: "10m",
+                        options: { temperature: 0.7, num_ctx: 2048, num_predict: 512 }
+                    }),
+                    signal: controller.signal
+                }).then(async (res) => {
+                    if (!res.ok) {
+                        const errBody = await res.text().catch(() => "");
+                        throw new Error(`Ollama HTTP ${res.status}: ${errBody || res.statusText}`);
+                    }
+                    return res.json();
+                });
+
+                const response: any = await Promise.race([fetchPromise, timeoutPromise]);
+                const latencyMs = Date.now() - tStart;
+                if (options?.reqId) {
+                    console.log(`[DIAG:${options.reqId}] 7. LLM response received (Provider: ollama, Latency: ${latencyMs}ms)`);
+                }
+                console.log(`[StructuredLog] [Event:ModelCall] [Provider:ollama] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Success]`);
+
+                const textOutput = response?.message?.content || response?.response || "";
+                return new AIMessage({
+                    content: textOutput,
+                    tool_calls: []
+                });
+            } catch (err: any) {
+                const latencyMs = Date.now() - tStart;
+                console.warn(`[StructuredLog] [Event:ModelCall] [Provider:ollama] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Failed] [Error:${err.message}]`);
+                throw err;
+            } finally {
+                clearTimeout(timer!);
+            }
         } else {
             throw new Error(`Unsupported provider type: ${candidate.provider}`);
         }
@@ -647,6 +712,33 @@ export class ModelRouter {
             process.env.GROQ_KEY
         );
 
+        const ollamaBaseUrl = getOllamaBaseUrl();
+        const ollamaModel = getOllamaModel();
+        let ollamaStatus: { status: string; fallbackMode?: boolean; details: string } = {
+            status: "offline",
+            details: "Ollama not running."
+        };
+        try {
+            const res = await fetch(`${ollamaBaseUrl}/api/tags`, { signal: AbortSignal.timeout(2000) });
+            if (res.ok) {
+                const data: any = await res.json().catch(() => ({}));
+                const models = Array.isArray(data?.models) ? data.models.map((m: any) => m.name) : [];
+                const hasModel = models.includes(ollamaModel);
+                ollamaStatus = {
+                    status: hasModel ? "connected" : "error",
+                    fallbackMode: this.isModelInCooldown("ollama-local"),
+                    details: hasModel
+                        ? `Ollama Ready (${ollamaModel}).`
+                        : `Ollama running at ${ollamaBaseUrl}, but model '${ollamaModel}' not found.`
+                };
+            }
+        } catch {
+            ollamaStatus = {
+                status: "offline",
+                details: "Ollama not running."
+            };
+        }
+
         return {
             gemini: {
                 status: hasGemini ? "connected" : "error",
@@ -658,10 +750,7 @@ export class ModelRouter {
                 fallbackMode: this.isModelInCooldown("groq-fast"),
                 details: hasGroq ? "Groq SDK Active." : "GROQ_API_KEY missing."
             },
-            ollama: {
-                status: "offline",
-                details: "Ollama not running."
-            }
+            ollama: ollamaStatus
         };
     }
 }

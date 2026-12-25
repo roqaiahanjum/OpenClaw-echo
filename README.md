@@ -28,10 +28,12 @@ OpenClaw Echo features a multi-provider model routing waterfall (Groq Fast prima
 
 ## 🔑 Key Architectural Capabilities
 
-### 1. Multi-Provider Waterfall Router
+### 1. Multi-Provider Waterfall Router (Hybrid Cloud + Local Ollama Fallback)
 - **Primary Fast Engine:** Routes requests through **Groq Fast (`openai/gpt-oss-20b`)** for sub-second classification, extraction, and code generation.
-- **Failover Cascade:** Automatically cascades to **Google Gemini Flash (`gemini-3.5-flash-lite`)** upon rate limits (`HTTP 429`), network timeouts, or provider connection drops, and then to **Groq Backup (`openai/gpt-oss-120b`)** if needed.
-- **Circuit Breakers:** Features independent 5-minute cooldown timers per provider with exponential backoff and jitter.
+- **Failover Cascade:** Automatically cascades to **Google Gemini Flash (`gemini-3.5-flash-lite`)** upon rate limits (`HTTP 429`), network timeouts, or provider connection drops, then to **Groq Backup (`openai/gpt-oss-120b`)**, and finally to **Ollama Local (`OLLAMA_MODEL`, default `llama3:latest` at `OLLAMA_BASE_URL`)** when cloud providers are unavailable or offline.
+- **Health Check & Timeouts:** `ModelRouter.checkHealth()` probes `${OLLAMA_BASE_URL}/api/tags` (2s timeout) and reports `"connected"`, `"error"` (model missing), or `"offline"`. Ollama inference uses `${OLLAMA_BASE_URL}/api/chat` with `OLLAMA_TIMEOUT_MS` (default `120000` ms).
+- **Offline Scope:** Local Ollama enables offline AI inference via `ModelRouter` and the local dashboard (`POST /api/chat`). Telegram messaging (`api.telegram.org`) still requires an active internet connection.
+- **Circuit Breakers:** Features independent 5-minute cooldown timers per provider with exponential backoff and jitter. `isInFallbackMode()` only triggers once all providers (including `ollama-local`) are in cooldown.
 
 ### 2. 4-Layer Chat-Scoped Memory Isolation + Graph-Augmented Retrieval
 Durable, isolated persistent storage powered by **Turso Cloud SQLite** (native HTTP Pipeline REST protocol) with local SQLite fallback:
@@ -176,7 +178,7 @@ To prevent host resource compromise and remote code execution vulnerabilities in
 | :--- | :--- |
 | **Language & Runtime** | Node.js (v22.12+), TypeScript (v5.6) |
 | **Web Server & Routing** | Express.js, Telegraf 4.x (Telegram Bot API) |
-| **AI Providers** | Groq SDK (primary: `openai/gpt-oss-20b`, backup: `openai/gpt-oss-120b`), Google Gemini (failover: `gemini-3.5-flash-lite`) |
+| **AI Providers** | Groq SDK (primary: `openai/gpt-oss-20b`, backup: `openai/gpt-oss-120b`), Google Gemini (failover: `gemini-3.5-flash-lite`), Ollama REST API (local fallback: `llama3:latest`) |
 | **Database & Persistence** | Turso Cloud SQLite (`@libsql/client` / HTTP Pipeline), SQLite3 local fallback |
 | **Search & Grounding** | Tavily Search API, Cheerio web scraping |
 | **Dashboard & UI** | React 19, Vite, TailwindCSS, Server-Sent Events (SSE) |
@@ -250,6 +252,11 @@ Configure your keys in `.env` (this file is excluded from Git tracking):
 GOOGLE_API_KEY=your_gemini_api_key_here
 GROQ_API_KEY=your_groq_api_key_here
 
+# Local Ollama Fallback (Used when cloud providers fail or are offline)
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=llama3:latest
+# OLLAMA_TIMEOUT_MS=120000
+
 # Telegram Configuration
 TELEGRAM_TOKEN=your_telegram_bot_token_here
 TELEGRAM_MODE=polling # or webhook
@@ -297,7 +304,7 @@ npx ts-node test_security_isolation_regression.ts
 
 ### Verified Test Suite Results:
 - **TypeScript Check (`npx tsc --noEmit`):** Passed (exit code `0`).
-- **Jest Unit & Integration (`npm test -- --runInBand`):** **4/4 suites and 23/23 tests passed** (`telegram.test.ts`, `auth.test.ts`, `dbAdapterTransaction.test.ts`, `memoryHealthAndVectors.test.ts`, including simulated Turso page-2 timeout fallback).
+- **Jest Unit & Integration (`npm test -- --runInBand`):** **5/5 suites and 29/29 tests passed** (`routerOllama.test.ts`, `telegram.test.ts`, `auth.test.ts`, `dbAdapterTransaction.test.ts`, `memoryHealthAndVectors.test.ts`, including Ollama `/api/tags` health checks, cloud-failure fallback, and simulated Turso page-2 timeout fallback).
 - **System-Wide Evaluation (`eval_run.log` & `eval_results.json`):** **58 of 60 evaluated tests passed (96.67%)**, **2 failed** (`C1-T8` topic switch contamination, `C3-T6` hallucinated fictitious Nobel laureate), and **4 skipped** by the sandbox safety policy (64 total scenarios).
 - **Security & Chat Isolation Regression Suite (`test_security_isolation_regression.ts`):** 10/10 checks covering chat-scoped isolation, stale vector invalidation, tool normalization, coding policy reporting, and graph isolation.
 
