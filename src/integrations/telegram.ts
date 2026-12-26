@@ -78,6 +78,7 @@ app.use(express.static(dashboardPath));
 
 const PORT = parseInt(process.env.PORT || "3005");
 const WEBHOOK_PATH = "/api/webhook";
+const CHAT_SCOPED_TOOLS = new Set(["search_memory", "delegate_task"]);
 
 let activePersonality: PersonalityMode = "standard";
 let isBotRunning = false;
@@ -276,22 +277,31 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
         const tStart = Date.now();
         DashboardLogger.log(`[Flow] Step 2: Retrieving context across 4 memory layers...`);
         let context = "";
-        const tMemStart = Date.now();
-        try {
-            context = await memory.getContext(input, chatId?.toString() || 'default', parentSignal);
-        } catch (e: any) {
-            context = "No previous context available.";
+        const chatScope = chatId?.toString() || 'default';
+        const recentHistoryRows = await memory.getRecentTurns(chatScope, 5).catch(() => []);
+        const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
+        const localIntent = classifyUserIntent(input, recentDialogueTurns);
+        const skipMemory = localIntent.intent === "CONVERSATION" && localIntent.confidence >= 0.95;
+
+        if (skipMemory) {
+            context = "";
+            DashboardLogger.log(`[Gate] Skipping memory retrieval: ${localIntent.reason}`);
+        } else {
+            const tMemStart = Date.now();
+            try {
+                context = await memory.getContext(input, chatScope, parentSignal);
+            } catch (e: any) {
+                context = "No previous context available.";
+            }
+            const tMemEnd = Date.now();
+            DashboardLogger.log(`[Memory] Retrieval: ${tMemEnd - tMemStart}ms`);
         }
-        const tMemEnd = Date.now();
-        DashboardLogger.log(`[Memory] Retrieval: ${tMemEnd - tMemStart}ms`);
 
         if (parentSignal?.aborted) {
             throw new Error("FLOW_ABORTED");
         }
 
         // ◄── STEP 3: INTENT CLASSIFICATION & MANDATORY AGENT ROUTING ──►
-        const recentHistoryRows = await memory.getRecentTurns(chatId?.toString() || 'default', 5).catch(() => []);
-        const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
         const dialogueHistoryFormatted = recentDialogueTurns.length > 0
             ? recentDialogueTurns.map(t => `User: ${t.user}\nAssistant: ${t.bot}`).join("\n\n")
             : "";
@@ -569,7 +579,11 @@ Context: ${context}`;
                         const toolStart = Date.now();
                         let output: string;
                         try {
-                            output = String(await tool.invoke(toolCall.args));
+                            const safeArgs = { ...(toolCall.args || {}) };
+                            if (CHAT_SCOPED_TOOLS.has(toolCall.name) || "chatId" in safeArgs) {
+                                safeArgs.chatId = chatId ? String(chatId) : undefined;
+                            }
+                            output = String(await tool.invoke(safeArgs));
                         } catch (toolErr: any) {
                             output = `Error executing tool '${toolCall.name}': ${toolErr.message || toolErr}`;
                             console.error(`[Tool Error] Failed to execute ${toolCall.name}:`, toolErr);
@@ -621,7 +635,10 @@ Context: ${context}`;
 
                                 if ((recovery.strategy === "modify_args" || recovery.strategy === "alternative_tool" || recovery.strategy === "retry_same")) {
                                     const targetToolName = recovery.newToolName || toolCall.name;
-                                    const targetArgs = recovery.newArgs || toolCall.args;
+                                    const targetArgs = { ...(recovery.newArgs || toolCall.args || {}) };
+                                    if (CHAT_SCOPED_TOOLS.has(targetToolName) || "chatId" in targetArgs) {
+                                        targetArgs.chatId = chatId ? String(chatId) : undefined;
+                                    }
                                     const recoveryTool = SkillRegistry.getToolByName(targetToolName);
 
                                     if (recoveryTool) {

@@ -8,6 +8,7 @@ dotenv.config();
 
 export interface GraphEntity {
     id: string;
+    chat_id: string;
     name: string;
     type: string;
     description?: string;
@@ -16,6 +17,7 @@ export interface GraphEntity {
 
 export interface GraphTriple {
     id: string;
+    chat_id: string;
     subject_id: string;
     subject_name: string;
     predicate: string;
@@ -31,8 +33,21 @@ export interface SubGraphTraversal {
     triples: GraphTriple[];
 }
 
+/**
+ * KnowledgeGraphManager
+ *
+ * Implements chat-isolated, graph-augmented retrieval over entity-relation-entity
+ * triples stored in Turso Cloud SQLite / local SQLite with bounded 2-hop BFS traversal.
+ *
+ * NOTE ON METHODOLOGY:
+ * This implementation provides deterministic, bounded 2-hop graph-augmented retrieval.
+ * It deliberately does NOT use Microsoft GraphRAG hierarchical summarization or
+ * Leiden community detection algorithms.
+ */
 export class KnowledgeGraphManager {
     private static instance: KnowledgeGraphManager;
+    private isInitialized: boolean = false;
+
     private get db(): IDatabaseConnection {
         return DatabaseConnectionFactory.getConnection();
     }
@@ -61,54 +76,60 @@ export class KnowledgeGraphManager {
     }
 
     private async initializeTables(): Promise<void> {
-        return new Promise((resolve, reject) => {
-            this.db.serialize(() => {
-                this.db.run(`
-                    CREATE TABLE IF NOT EXISTS graph_entities (
-                        id TEXT PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        type TEXT DEFAULT 'CONCEPT',
-                        description TEXT,
-                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-                    )
-                `);
+        try {
+            await this.db.run(`
+                CREATE TABLE IF NOT EXISTS graph_entities (
+                    id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL,
+                    type TEXT DEFAULT 'CONCEPT',
+                    description TEXT,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
 
-                this.db.run(`
-                    CREATE TABLE IF NOT EXISTS graph_triples (
-                        id TEXT PRIMARY KEY,
-                        subject_id TEXT NOT NULL,
-                        subject_name TEXT NOT NULL,
-                        predicate TEXT NOT NULL,
-                        object_id TEXT NOT NULL,
-                        object_name TEXT NOT NULL,
-                        confidence REAL DEFAULT 1.0,
-                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                        UNIQUE(subject_id, predicate, object_id)
-                    )
-                `);
+            await this.db.run(`
+                CREATE TABLE IF NOT EXISTS graph_triples (
+                    id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL DEFAULT 'default',
+                    subject_id TEXT NOT NULL,
+                    subject_name TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object_id TEXT NOT NULL,
+                    object_name TEXT NOT NULL,
+                    confidence REAL DEFAULT 1.0,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
 
-                this.db.run(`CREATE INDEX IF NOT EXISTS idx_triple_sub ON graph_triples(subject_id)`);
-                this.db.run(`CREATE INDEX IF NOT EXISTS idx_triple_obj ON graph_triples(object_id)`);
-                this.db.run(`CREATE INDEX IF NOT EXISTS idx_triple_pred ON graph_triples(predicate)`, (err) => {
-                    if (err) reject(err);
-                    else resolve();
-                });
-            });
-        });
+            // Migration: Add chat_id column if it doesn't exist on older schema
+            await this.db.run(`ALTER TABLE graph_entities ADD COLUMN chat_id TEXT NOT NULL DEFAULT 'default'`).catch(() => {});
+            await this.db.run(`ALTER TABLE graph_triples ADD COLUMN chat_id TEXT NOT NULL DEFAULT 'default'`).catch(() => {});
+
+            await this.db.run(`CREATE INDEX IF NOT EXISTS idx_triple_chat_sub ON graph_triples(chat_id, subject_id)`).catch(() => {});
+            await this.db.run(`CREATE INDEX IF NOT EXISTS idx_triple_chat_obj ON graph_triples(chat_id, object_id)`).catch(() => {});
+            await this.db.run(`CREATE INDEX IF NOT EXISTS idx_triple_chat_pred ON graph_triples(chat_id, predicate)`).catch(() => {});
+            await this.db.run(`CREATE INDEX IF NOT EXISTS idx_entity_chat ON graph_entities(chat_id)`).catch(() => {});
+        } catch (err: any) {
+            console.warn("[KnowledgeGraphManager] Table initialization notice:", err?.message);
+        }
     }
 
-    public async upsertEntity(name: string, type: string = "CONCEPT", description: string = ""): Promise<GraphEntity> {
+    public async upsertEntity(name: string, type: string = "CONCEPT", description: string = "", chatId: string = "default"): Promise<GraphEntity> {
         await this.initialize().catch(() => {});
-        const id = this.normalizeSlug(name);
+        const targetChatId = String(chatId || "default").trim();
+        const baseSlug = this.normalizeSlug(name);
+        const id = `${targetChatId}#${baseSlug}`;
 
         return new Promise((resolve, reject) => {
             this.db.run(
-                `INSERT INTO graph_entities (id, name, type, description, created_at)
-                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                `INSERT INTO graph_entities (id, chat_id, name, type, description, created_at)
+                 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                  ON CONFLICT(id) DO UPDATE SET
                    type = excluded.type,
+                   chat_id = excluded.chat_id,
                    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE graph_entities.description END`,
-                [id, name.trim(), type.toUpperCase(), description],
+                [id, targetChatId, name.trim(), type.toUpperCase(), description],
                 (err) => {
                     if (err) {
                         console.error("[Graph] Upsert Entity Error:", err.message);
@@ -116,6 +137,7 @@ export class KnowledgeGraphManager {
                     } else {
                         resolve({
                             id,
+                            chat_id: targetChatId,
                             name: name.trim(),
                             type: type.toUpperCase(),
                             description,
@@ -131,30 +153,32 @@ export class KnowledgeGraphManager {
         subjectName: string,
         predicate: string,
         objectName: string,
-        options?: { subjectType?: string; objectType?: string; confidence?: number }
+        options?: { subjectType?: string; objectType?: string; confidence?: number; chatId?: string }
     ): Promise<boolean> {
         await this.initialize().catch(() => {});
+        const targetChatId = String(options?.chatId || "default").trim();
 
-        const subEntity = await this.upsertEntity(subjectName, options?.subjectType || "CONCEPT");
-        const objEntity = await this.upsertEntity(objectName, options?.objectType || "CONCEPT");
+        const subEntity = await this.upsertEntity(subjectName, options?.subjectType || "CONCEPT", "", targetChatId);
+        const objEntity = await this.upsertEntity(objectName, options?.objectType || "CONCEPT", "", targetChatId);
         const normPred = predicate.trim().toUpperCase().replace(/\s+/g, "_");
-        const tripleId = `rel_${subEntity.id}_${normPred}_${objEntity.id}`;
+        const tripleId = `rel_${targetChatId}_${this.normalizeSlug(subjectName)}_${normPred}_${this.normalizeSlug(objectName)}`;
         const confidence = options?.confidence || 1.0;
 
         return new Promise((resolve) => {
             this.db.run(
-                `INSERT INTO graph_triples (id, subject_id, subject_name, predicate, object_id, object_name, confidence, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                 ON CONFLICT(subject_id, predicate, object_id) DO UPDATE SET
+                `INSERT INTO graph_triples (id, chat_id, subject_id, subject_name, predicate, object_id, object_name, confidence, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 ON CONFLICT(id) DO UPDATE SET
                    confidence = excluded.confidence,
+                   chat_id = excluded.chat_id,
                    created_at = CURRENT_TIMESTAMP`,
-                [tripleId, subEntity.id, subEntity.name, normPred, objEntity.id, objEntity.name, confidence],
+                [tripleId, targetChatId, subEntity.id, subEntity.name, normPred, objEntity.id, objEntity.name, confidence],
                 (err) => {
                     if (err) {
                         console.error("[Graph] Add Triple Error:", err.message);
                         resolve(false);
                     } else {
-                        console.log(`[Graph] Triple Stored -> (${subEntity.name}) -[${normPred}]-> (${objEntity.name})`);
+                        console.log(`[Graph] Triple Stored [Chat:${targetChatId}] -> (${subEntity.name}) -[${normPred}]-> (${objEntity.name})`);
                         resolve(true);
                     }
                 }
@@ -162,10 +186,17 @@ export class KnowledgeGraphManager {
         });
     }
 
-    public async traverseSubGraph(seedNames: string[], maxDepth: number = 2): Promise<SubGraphTraversal> {
+    /**
+     * Bounded Two-Hop Traversal with Strict Chat Isolation
+     *
+     * Queries only triples and entities where chat_id matches targetChatId.
+     * Prevents cross-chat relational leakage.
+     */
+    public async traverseSubGraph(seedNames: string[], maxDepth: number = 2, chatId: string = "default"): Promise<SubGraphTraversal> {
         await this.initialize().catch(() => {});
+        const targetChatId = String(chatId || "default").trim();
 
-        const seedSlugs = seedNames.map(n => this.normalizeSlug(n));
+        const seedSlugs = seedNames.map(n => `${targetChatId}#${this.normalizeSlug(n)}`);
         const visitedEntityIds = new Set<string>(seedSlugs);
         const visitedTripleIds = new Set<string>();
         const resultTriples: GraphTriple[] = [];
@@ -180,8 +211,8 @@ export class KnowledgeGraphManager {
             for (const entityId of currentQueue) {
                 const triples: GraphTriple[] = await new Promise((resolve) => {
                     this.db.all<GraphTriple>(
-                        `SELECT * FROM graph_triples WHERE subject_id = ? OR object_id = ?`,
-                        [entityId, entityId],
+                        `SELECT * FROM graph_triples WHERE chat_id = ? AND (subject_id = ? OR object_id = ?)`,
+                        [targetChatId, entityId, entityId],
                         (err, rows) => resolve(rows || [])
                     );
                 });
@@ -207,8 +238,8 @@ export class KnowledgeGraphManager {
             const placeholders = Array.from(visitedEntityIds).map(() => "?").join(",");
             const entities: GraphEntity[] = await new Promise((resolve) => {
                 this.db.all<GraphEntity>(
-                    `SELECT * FROM graph_entities WHERE id IN (${placeholders})`,
-                    Array.from(visitedEntityIds),
+                    `SELECT * FROM graph_entities WHERE chat_id = ? AND id IN (${placeholders})`,
+                    [targetChatId, ...Array.from(visitedEntityIds)],
                     (err, rows) => resolve(rows || [])
                 );
             });
@@ -229,11 +260,17 @@ export class KnowledgeGraphManager {
             t => `(${t.subject_name}) --[${t.predicate}]--> (${t.object_name})`
         );
 
-        return `[KNOWLEDGE GRAPH RELATIONS (2-HOP GraphRAG)]\n` + tripleStrings.join("\n");
+        return `[GRAPH-AUGMENTED RELATIONS (Bounded 2-Hop Traversal)]\n` + tripleStrings.join("\n");
     }
 
-    public async getGraphStats(): Promise<{ entities: number; triples: number }> {
+    public async getGraphStats(chatId?: string): Promise<{ entities: number; triples: number }> {
         await this.initialize().catch(() => {});
+        if (chatId) {
+            const targetChatId = String(chatId).trim();
+            const entities: number = await new Promise(res => this.db.get<{ c: number }>(`SELECT COUNT(*) as c FROM graph_entities WHERE chat_id = ?`, [targetChatId], (e, r) => res(r ? r.c : 0)));
+            const triples: number = await new Promise(res => this.db.get<{ c: number }>(`SELECT COUNT(*) as c FROM graph_triples WHERE chat_id = ?`, [targetChatId], (e, r) => res(r ? r.c : 0)));
+            return { entities, triples };
+        }
         const entities: number = await new Promise(res => this.db.get<{ c: number }>(`SELECT COUNT(*) as c FROM graph_entities`, [], (e, r) => res(r ? r.c : 0)));
         const triples: number = await new Promise(res => this.db.get<{ c: number }>(`SELECT COUNT(*) as c FROM graph_triples`, [], (e, r) => res(r ? r.c : 0)));
         return { entities, triples };

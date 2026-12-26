@@ -2,6 +2,7 @@
 import sqlite3 from "sqlite3";
 import { MemoryVectorStore } from "@langchain/classic/vectorstores/memory";
 import { GoogleGenerativeAIEmbeddings } from "@langchain/google-genai";
+import type { EmbeddingsInterface } from "@langchain/core/embeddings";
 import * as dotenv from "dotenv";
 import * as fs from "fs/promises";
 import * as path from "path";
@@ -46,9 +47,10 @@ export type MemoryType = "USER_FACT" | "CONVERSATION" | "KNOWLEDGE" | "SUMMARY";
 export class MemoryManager {
     private static instance: MemoryManager;
     private vectorStore: MemoryVectorStore | null = null;
-    private embeddings: GoogleGenerativeAIEmbeddings;
+    private embeddings: EmbeddingsInterface | null = null;
     private storagePath: string = SEMANTIC_CORE_PATH;
     private isInitialized: boolean = false;
+    private initPromise: Promise<void> | null = null;
     private embeddingCache = new Map<string, number[]>();
 
     private customDb?: IDatabaseConnection;
@@ -57,23 +59,42 @@ export class MemoryManager {
         return this.customDb || DatabaseConnectionFactory.getConnection();
     }
 
-    private constructor(customDb?: IDatabaseConnection) {
+    private constructor(customDb?: IDatabaseConnection, customEmbeddings?: EmbeddingsInterface) {
         if (customDb) {
             this.customDb = customDb;
         }
-        const apiKey = 
-            process.env.GOOGLE_API_KEY || 
-            process.env.GEMINI_API_KEY || 
-            process.env.GEMINI_KEY;
+        if (customEmbeddings) {
+            this.embeddings = customEmbeddings;
+            return;
+        }
+        const apiKey = (
+            process.env.GOOGLE_API_KEY ||
+            process.env.GEMINI_API_KEY ||
+            process.env.GEMINI_KEY ||
+            ""
+        ).trim();
 
-        this.embeddings = new GoogleGenerativeAIEmbeddings({
-            apiKey: apiKey!,
-            model: 'gemini-embedding-001',
-        });
+        if (apiKey) {
+            this.embeddings = new GoogleGenerativeAIEmbeddings({
+                apiKey,
+                model: 'gemini-embedding-001',
+            });
+        } else {
+            this.embeddings = null;
+        }
     }
 
     public setCustomDb(customDb?: IDatabaseConnection): void {
         this.customDb = customDb;
+    }
+
+    public setCustomEmbeddings(embeddings: EmbeddingsInterface | null): void {
+        this.embeddings = embeddings;
+        // Force vector store re-initialization with the new embedding provider
+        this.vectorStore = null;
+        this.isInitialized = false;
+        this.initPromise = null;
+        this.embeddingCache.clear();
     }
 
     public static getInstance(): MemoryManager {
@@ -89,133 +110,179 @@ export class MemoryManager {
 
     public async initialize(): Promise<void> {
         if (this.isInitialized) return;
-        await this.initializeTables();
-        await this.initVectorStore();
-        this.isInitialized = true;
+        if (!this.initPromise) {
+            this.initPromise = (async () => {
+                await this.initializeTables();
+                await this.initVectorStore();
+                this.isInitialized = true;
+            })().catch((err) => {
+                this.initPromise = null;
+                throw err;
+            });
+        }
+        return this.initPromise;
     }
 
     private async initializeTables(): Promise<void> {
-        return new Promise((resolve, reject) => {
-            this.db.serialize(() => {
-                this.db.run(`
-                    CREATE TABLE IF NOT EXISTS interactions (
-                        id TEXT PRIMARY KEY,
-                        chat_id TEXT DEFAULT 'default',
-                        user_msg TEXT,
-                        agent_res TEXT,
-                        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-                    )
-                `, (err) => { if (err) reject(err); });
+        await this.db.run(`
+            CREATE TABLE IF NOT EXISTS interactions (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT DEFAULT 'default',
+                user_msg TEXT,
+                agent_res TEXT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        `);
 
-                this.db.all(`PRAGMA table_info(interactions)`, (err, rows: any[]) => {
-                    const colNames = (rows || []).map((r: any) => r.name);
-                    if (!colNames.includes('chat_id')) {
-                        this.db.run(`ALTER TABLE interactions ADD COLUMN chat_id TEXT DEFAULT 'default'`, () => { });
-                    }
-                    if (!colNames.includes('is_meta')) {
-                        this.db.run(`ALTER TABLE interactions ADD COLUMN is_meta INTEGER DEFAULT 0`, () => { });
-                    }
-                });
+        const interactionCols: any[] = await this.db.all(`PRAGMA table_info(interactions)`);
+        const interactionColNames = (interactionCols || []).map((r: any) => r.name);
+        if (!interactionColNames.includes('chat_id')) {
+            await this.db.run(`ALTER TABLE interactions ADD COLUMN chat_id TEXT DEFAULT 'default'`);
+        }
+        if (!interactionColNames.includes('is_meta')) {
+            await this.db.run(`ALTER TABLE interactions ADD COLUMN is_meta INTEGER DEFAULT 0`);
+        }
 
-                this.db.run(`
-                    CREATE TABLE IF NOT EXISTS summaries (
-                        id TEXT PRIMARY KEY,
-                        chat_id TEXT DEFAULT 'default',
-                        from_interaction INTEGER,
-                        to_interaction INTEGER,
-                        summary_text TEXT,
-                        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-                    )
-                `, (err) => { if (err) reject(err); });
+        await this.db.run(`
+            CREATE TABLE IF NOT EXISTS summaries (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT DEFAULT 'default',
+                from_interaction INTEGER,
+                to_interaction INTEGER,
+                summary_text TEXT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        `);
 
-                this.db.all(`PRAGMA table_info(summaries)`, (err, cols) => {
-                    if (!err && cols && Array.isArray(cols)) {
-                        const colNames = cols.map(c => c.name);
-                        if (!colNames.includes('chat_id')) {
-                            this.db.run(`ALTER TABLE summaries ADD COLUMN chat_id TEXT DEFAULT 'default'`, () => { });
-                        }
-                    }
-                });
-                this.db.run(`CREATE INDEX IF NOT EXISTS idx_summaries_chat ON summaries(chat_id)`, () => { });
+        const summaryCols: any[] = await this.db.all(`PRAGMA table_info(summaries)`);
+        if (Array.isArray(summaryCols)) {
+            const summaryColNames = summaryCols.map((c: any) => c.name);
+            if (!summaryColNames.includes('chat_id')) {
+                await this.db.run(`ALTER TABLE summaries ADD COLUMN chat_id TEXT DEFAULT 'default'`);
+            }
+        }
+        await this.db.run(`CREATE INDEX IF NOT EXISTS idx_summaries_chat ON summaries(chat_id)`);
 
-                // Ensure knowledge table supports per-user isolation with composite uniqueness on (chat_id, key)
-                this.db.all(`SELECT sql FROM sqlite_master WHERE type='table' AND name='knowledge'`, (err, rows: any[]) => {
-                    if (err) return reject(err);
-                    if (!rows || rows.length === 0) {
-                        this.db.run(`
-                            CREATE TABLE IF NOT EXISTS knowledge (
-                                id TEXT PRIMARY KEY,
-                                chat_id TEXT DEFAULT 'default',
-                                category TEXT,
-                                key TEXT,
-                                value TEXT,
-                                confidence REAL DEFAULT 1.0,
-                                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                                UNIQUE(chat_id, key)
+        await this.db.run(`
+            CREATE TABLE IF NOT EXISTS semantic_vectors (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT DEFAULT 'default',
+                content TEXT,
+                metadata TEXT,
+                embedding TEXT
+            )
+        `);
+        await this.db.run(`CREATE INDEX IF NOT EXISTS idx_semantic_vectors_chat ON semantic_vectors(chat_id)`);
+
+        // Ensure knowledge table supports per-user isolation with composite uniqueness on (chat_id, key)
+        const rows: any[] = await this.db.all(`SELECT sql FROM sqlite_master WHERE type='table' AND name='knowledge'`);
+        if (!rows || rows.length === 0) {
+            await this.db.run(`
+                CREATE TABLE IF NOT EXISTS knowledge (
+                    id TEXT PRIMARY KEY,
+                    chat_id TEXT DEFAULT 'default',
+                    category TEXT,
+                    key TEXT,
+                    value TEXT,
+                    confidence REAL DEFAULT 1.0,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(chat_id, key)
+                )
+            `);
+            await this.db.run(`CREATE INDEX IF NOT EXISTS idx_knowledge_chat_key ON knowledge(chat_id, key)`);
+        } else {
+            const createSql = rows[0]?.sql || "";
+            if (createSql.includes("key TEXT UNIQUE") || !createSql.includes("chat_id")) {
+                console.log("[Memory] Migrating legacy knowledge table to support multi-user isolation...");
+                const chatIdExpr = createSql.includes("chat_id") ? "COALESCE(chat_id, 'default')" : "'default'";
+                await this.db.batch([
+                    { sql: `DROP TABLE IF EXISTS knowledge_v2` },
+                    {
+                        sql: `
+                            CREATE TABLE knowledge_v2 (
+                               id TEXT PRIMARY KEY,
+                               chat_id TEXT DEFAULT 'default',
+                               category TEXT,
+                               key TEXT,
+                               value TEXT,
+                               confidence REAL DEFAULT 1.0,
+                               timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                               UNIQUE(chat_id, key)
                             )
-                        `, (createErr) => {
-                            if (createErr) reject(createErr);
-                            else {
-                                this.db.run(`CREATE INDEX IF NOT EXISTS idx_knowledge_chat_key ON knowledge(chat_id, key)`, () => resolve());
-                            }
-                        });
-                    } else {
-                        const createSql = rows[0]?.sql || "";
-                        if (createSql.includes("key TEXT UNIQUE") || !createSql.includes("chat_id")) {
-                            console.log("[Memory] Migrating legacy knowledge table to support multi-user isolation...");
-                            this.db.serialize(() => {
-                                this.db.run(`
-                                    CREATE TABLE IF NOT EXISTS knowledge_v2 (
-                                       id TEXT PRIMARY KEY,
-                                       chat_id TEXT DEFAULT 'default',
-                                       category TEXT,
-                                       key TEXT,
-                                       value TEXT,
-                                       confidence REAL DEFAULT 1.0,
-                                       timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                                       UNIQUE(chat_id, key)
-                                    )
-                                `);
-                                this.db.run(`
-                                    INSERT OR IGNORE INTO knowledge_v2 (id, chat_id, category, key, value, confidence, timestamp)
-                                    SELECT id, 'default', category, key, value, confidence, timestamp FROM knowledge
-                                `);
-                                this.db.run(`DROP TABLE knowledge`);
-                                this.db.run(`ALTER TABLE knowledge_v2 RENAME TO knowledge`);
-                                this.db.run(`CREATE INDEX IF NOT EXISTS idx_knowledge_chat_key ON knowledge(chat_id, key)`, (idxErr) => {
-                                    if (idxErr) console.warn("[Memory] Index creation warning:", idxErr.message);
-                                    resolve();
-                                });
-                            });
-                        } else {
-                            this.db.run(`CREATE INDEX IF NOT EXISTS idx_knowledge_chat_key ON knowledge(chat_id, key)`, () => resolve());
-                        }
-                    }
-                });
-            });
-        });
+                        `
+                    },
+                    {
+                        sql: `
+                            INSERT OR IGNORE INTO knowledge_v2 (id, chat_id, category, key, value, confidence, timestamp)
+                            SELECT id, ${chatIdExpr}, category, key, value, confidence, timestamp FROM knowledge
+                        `
+                    },
+                    { sql: `DROP TABLE knowledge` },
+                    { sql: `ALTER TABLE knowledge_v2 RENAME TO knowledge` },
+                    { sql: `CREATE INDEX IF NOT EXISTS idx_knowledge_chat_key ON knowledge(chat_id, key)` }
+                ]);
+            } else {
+                await this.db.run(`CREATE INDEX IF NOT EXISTS idx_knowledge_chat_key ON knowledge(chat_id, key)`);
+            }
+        }
     }
 
     private async initVectorStore(): Promise<void> {
+        if (!this.embeddings) {
+            console.warn("[Memory] GOOGLE_API_KEY not configured — semantic vector search disabled; SQLite/Turso layers remain active.");
+            this.vectorStore = null;
+            return;
+        }
         try {
             this.vectorStore = new MemoryVectorStore(this.embeddings);
 
             let serialized: SerializedVector[] = [];
 
-            // If Turso is the active database, attempt loading cloud semantic_vectors first
+            // If Turso is the active database, attempt paginated loading of cloud semantic_vectors first
+            // Bounded hydration budget prevents Render free-tier cold starts from downloading thousands of 3072-dim rows
             if (this.db && this.db.getDriverName() === "turso") {
-                try {
-                    const rows = await this.db.all<any>(`SELECT id, chat_id, content, metadata, embedding FROM semantic_vectors`);
-                    if (rows && rows.length > 0) {
-                        console.log(`[Memory] Loading ${rows.length} semantic vectors from Turso cloud...`);
-                        serialized = rows.map(r => ({
-                            content: r.content,
-                            metadata: typeof r.metadata === "string" ? JSON.parse(r.metadata) : (r.metadata || {}),
-                            embedding: typeof r.embedding === "string" ? JSON.parse(r.embedding) : (r.embedding || [])
-                        }));
+                const PAGE_SIZE = 50;
+                const MAX_STARTUP_VECTORS = Number(process.env.MAX_STARTUP_VECTORS) || 500;
+                const MAX_HYDRATION_MS = Number(process.env.MAX_VECTOR_HYDRATION_MS) || 8000;
+                const hydrateStart = Date.now();
+                let offset = 0;
+                let partialFailure = false;
+                let budgetReached = false;
+
+                while (true) {
+                    if (serialized.length >= MAX_STARTUP_VECTORS || Date.now() - hydrateStart >= MAX_HYDRATION_MS) {
+                        budgetReached = true;
+                        console.warn(`[Memory] Turso vector hydration cap reached (loaded=${serialized.length}, elapsed=${Date.now() - hydrateStart}ms, maxVectors=${MAX_STARTUP_VECTORS}, maxMs=${MAX_HYDRATION_MS}). Stopping to protect startup latency and RAM.`);
+                        break;
                     }
-                } catch (e: any) {
-                    console.warn("[Memory] Could not load vectors from Turso cloud table:", e.message);
+                    try {
+                        const rows = await this.db.all<any>(
+                            `SELECT id, chat_id, content, metadata, embedding FROM semantic_vectors ORDER BY id ASC LIMIT ? OFFSET ?`,
+                            [PAGE_SIZE, offset]
+                        );
+                        if (!rows || rows.length === 0) {
+                            break;
+                        }
+                        for (const r of rows) {
+                            serialized.push({
+                                content: r.content,
+                                metadata: typeof r.metadata === "string" ? JSON.parse(r.metadata) : (r.metadata || {}),
+                                embedding: typeof r.embedding === "string" ? JSON.parse(r.embedding) : (r.embedding || [])
+                            });
+                        }
+                        if (rows.length < PAGE_SIZE) {
+                            break;
+                        }
+                        offset += rows.length;
+                    } catch (e: any) {
+                        partialFailure = true;
+                        console.warn(`[Memory] Could not load vectors from Turso cloud table at offset ${offset}:`, e.message);
+                        break;
+                    }
+                }
+
+                if (serialized.length > 0) {
+                    console.log(`[Memory] Loaded ${serialized.length} semantic vectors from Turso cloud (paginated${partialFailure ? ", partial" : ""}${budgetReached ? ", capped" : ""}).`);
                 }
             }
 
@@ -596,7 +663,10 @@ export class MemoryManager {
 
     // --- MEMORY SEARCH ENGINE ---
 
-    public async searchMemory(query: string, chatId: string = "default"): Promise<string> {
+    public async searchMemory(query: string, chatId: string): Promise<string> {
+        if (!chatId || !String(chatId).trim()) {
+            return "";
+        }
         await this.initialize().catch(() => { });
         const results: string[] = [];
         const lowerQ = query.toLowerCase().trim();
@@ -957,8 +1027,18 @@ export class MemoryManager {
                                         timestamp: new Date().toISOString()
                                     }
                                 };
-                                await this.vectorStore.addDocuments([newDoc]);
-                                this.persistSingleVector(newDoc).catch(() => {});
+                                let vecTimer: NodeJS.Timeout | undefined;
+                                try {
+                                    await Promise.race([
+                                        this.vectorStore.addDocuments([newDoc]),
+                                        new Promise<never>((_, reject) => {
+                                            vecTimer = setTimeout(() => reject(new Error("VECTOR_EMBED_TIMEOUT_10S")), 10000);
+                                        })
+                                    ]);
+                                    this.persistSingleVector(newDoc).catch(() => {});
+                                } finally {
+                                    if (vecTimer) clearTimeout(vecTimer);
+                                }
                             } catch (vErr: any) {
                                 console.warn("[Memory] Vector Embedding Error (Ignored for interaction save):", vErr.message);
                             }
@@ -1046,7 +1126,7 @@ export class MemoryManager {
                 this.executeLayerWithTimeout("Layer 2 (Vector Search)", () => this.getSemanticContext(userInput, chatId), ""),
                 this.executeLayerWithTimeout("Layer 3 (Knowledge Facts)", () => this.getAllFacts(chatId), []),
                 this.executeLayerWithTimeout("Layer 4 (Summaries)", () => this.getRelevantSummaries(chatId), []),
-                this.executeLayerWithTimeout("GraphRAG", () => kg.traverseSubGraph(seedKeywords, 2), { seedEntities: [], visitedEntities: [], triples: [] })
+                this.executeLayerWithTimeout("GraphRAG", () => kg.traverseSubGraph(seedKeywords, 2, chatId), { seedEntities: [], visitedEntities: [], triples: [] })
             ]);
 
             const perLayerLog = `Layer 1 (Recent History): ${l1.durationMs}ms | Layer 2 (Vector Search): ${l2.durationMs}ms | Layer 3 (Knowledge Facts): ${l3.durationMs}ms | Layer 4 (Summaries): ${l4.durationMs}ms | GraphRAG: ${lKg.durationMs}ms`;
@@ -1087,7 +1167,7 @@ export class MemoryManager {
             }
 
             if (graphText && graphText.trim()) {
-                sections.push(`=== KNOWLEDGE GRAPH CONNECTIONS (GraphRAG) ===\n${graphText.trim()}`);
+                sections.push(`=== GRAPH-AUGMENTED RELATIONS (Bounded 2-Hop Traversal) ===\n${graphText.trim()}`);
             }
 
             if (summariesText.trim()) {
@@ -1173,9 +1253,14 @@ export class MemoryManager {
     }
 
     public async checkHealth(): Promise<{ sqlite: { status: string; details: string }; chroma: { status: string; details: string } }> {
-        const stats = await this.getStats().catch(() => ({ vectors: 0 }));
-        const sqliteStatus = this.db ? "connected" : "error";
-        const sqliteDetails = this.db ? "SQLite Database Connected." : "SQLite Database Connection failed.";
+        const dbHealth = this.db
+            ? await this.db.checkHealth().catch((e: any) => ({ status: "error" as const, details: e.message, driver: this.db.getDriverName() }))
+            : { status: "error" as const, details: "Database connection unavailable.", driver: "none" };
+        const stats = dbHealth.status === "connected"
+            ? await this.getStats().catch(() => ({ vectors: 0 }))
+            : { vectors: 0 };
+        const sqliteStatus = dbHealth.status === "connected" ? "connected" : "error";
+        const sqliteDetails = dbHealth.details || (sqliteStatus === "connected" ? "Database Connected." : "Database Connection failed.");
         const chromaStatus = this.vectorStore ? "connected" : "offline";
         const chromaDetails = this.vectorStore ? `Vector store active with ${stats.vectors} semantic vectors.` : "Vector store offline.";
 

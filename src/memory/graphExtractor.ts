@@ -34,27 +34,27 @@ export class GraphExtractor {
         this.graph = KnowledgeGraphManager.getInstance();
     }
 
-    public async extractAndStore(userMessage: string): Promise<number> {
+    public async extractAndStore(userMessage: string, chatId: string = "default"): Promise<number> {
         const text = userMessage.trim();
         if (!text || text.length < 5) return 0;
 
-        let count = await this.extractRegexTriples(text);
+        let count = await this.extractRegexTriples(text, chatId);
 
         if (count === 0 && text.split(/\s+/).length > 4) {
-            count = await this.extractTriplesViaLLM(text);
+            count = await this.extractTriplesViaLLM(text, chatId);
         }
 
         return count;
     }
 
-    private async extractRegexTriples(text: string): Promise<number> {
+    private async extractRegexTriples(text: string, chatId: string = "default"): Promise<number> {
         let extractedCount = 0;
 
         // Pattern 1: User name ("my name is X" / "call me X")
         const nameMatch = text.match(/(?:my name is|call me)\s+([A-Z][a-zA-Z]+)/i);
         if (nameMatch && nameMatch[1]) {
             const name = nameMatch[1].trim();
-            await this.graph.addTriple("User", "IS_NAMED", name, { subjectType: "USER", objectType: "PERSON" });
+            await this.graph.addTriple("User", "IS_NAMED", name, { subjectType: "USER", objectType: "PERSON", chatId });
             extractedCount++;
         }
 
@@ -62,7 +62,7 @@ export class GraphExtractor {
         const projectMatch = text.match(/(?:my project is|building|working on|developing)\s+([A-Za-z0-9\s\-_]+?)(?:\.|,|\s+as|\s+for|$)/i);
         if (projectMatch && projectMatch[1] && projectMatch[1].length > 3) {
             const project = projectMatch[1].trim();
-            await this.graph.addTriple("User", "DEVELOPING_PROJECT", project, { subjectType: "USER", objectType: "PROJECT" });
+            await this.graph.addTriple("User", "DEVELOPING_PROJECT", project, { subjectType: "USER", objectType: "PROJECT", chatId });
             extractedCount++;
         }
 
@@ -70,7 +70,7 @@ export class GraphExtractor {
         const techMatch = text.match(/(?:using|uses|built with|developed with)\s+([A-Za-z0-9\s\-_,]+?)\s+(?:for|as|in|$)/i);
         if (techMatch && techMatch[1]) {
             const tech = techMatch[1].trim();
-            await this.graph.addTriple("OpenClaw Echo", "USES_TECH", tech, { subjectType: "PROJECT", objectType: "TECHNOLOGY" });
+            await this.graph.addTriple("OpenClaw Echo", "USES_TECH", tech, { subjectType: "PROJECT", objectType: "TECHNOLOGY", chatId });
             extractedCount++;
         }
 
@@ -78,14 +78,14 @@ export class GraphExtractor {
         const eduMatch = text.match(/(?:studying|student at|study at)\s+([A-Za-z0-9\s]+?)(?:\.|,|$)/i);
         if (eduMatch && eduMatch[1]) {
             const inst = eduMatch[1].trim();
-            await this.graph.addTriple("User", "ENROLLED_AT", inst, { subjectType: "USER", objectType: "ORGANIZATION" });
+            await this.graph.addTriple("User", "ENROLLED_AT", inst, { subjectType: "USER", objectType: "ORGANIZATION", chatId });
             extractedCount++;
         }
 
         return extractedCount;
     }
 
-    public async extractTriplesViaLLM(userMessage: string): Promise<number> {
+    public async extractTriplesViaLLM(userMessage: string, chatId: string = "default"): Promise<number> {
         try {
             const router = ModelRouter.getInstance();
             if (router.isInFallbackMode()) return 0;
@@ -129,10 +129,10 @@ export class GraphExtractor {
             let added = 0;
             for (const t of triples) {
                 if (Array.isArray(t) && t.length >= 3) {
-                    const ok = await this.graph.addTriple(t[0], t[1], t[2]);
+                    const ok = await this.graph.addTriple(t[0], t[1], t[2], { chatId });
                     if (ok) added++;
                 } else if (t && t.subject && t.predicate && t.object) {
-                    const ok = await this.graph.addTriple(t.subject, t.predicate, t.object);
+                    const ok = await this.graph.addTriple(t.subject, t.predicate, t.object, { chatId });
                     if (ok) added++;
                 }
             }
@@ -147,6 +147,6 @@ export class GraphExtractor {
 export const graphExtractor = new GraphExtractor();
 
 export async function extractAndStoreTriples(userMessage: string, chatId?: string): Promise<number> {
-    return graphExtractor.extractAndStore(userMessage);
+    return graphExtractor.extractAndStore(userMessage, chatId || "default");
 }
 
