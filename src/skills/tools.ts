@@ -250,7 +250,92 @@ export function stripHtmlToText(html: string): string {
  * Web Search Tool (The Oracle)
  * Powered by Tavily Search API.
  */
-function cleanSnippetText(rawText: string): string {
+const RECOGNIZED_OFFICIAL_DOMAINS: Array<{ host: string; topicHints: RegExp }> = [
+    { host: "nodejs.org", topicHints: /\bnode(?:\.?js)?\b/i },
+    { host: "python.org", topicHints: /\bpython\b/i },
+    { host: "docs.python.org", topicHints: /\bpython\b/i },
+    { host: "peps.python.org", topicHints: /\bpython\b|\bpep\s*\d+\b/i },
+    { host: "devguide.python.org", topicHints: /\bpython\b/i },
+    { host: "typescriptlang.org", topicHints: /\btypescript\b/i },
+    { host: "developer.mozilla.org", topicHints: /\b(?:mdn|javascript|html|css|web\s+api|fetch)\b/i },
+    { host: "react.dev", topicHints: /\breact(?:\.?js)?\b/i },
+    { host: "expressjs.com", topicHints: /\bexpress(?:\.?js)?\b/i },
+    { host: "sqlite.org", topicHints: /\bsqlite\b/i },
+    { host: "docs.turso.tech", topicHints: /\bturso\b/i },
+    { host: "turso.tech", topicHints: /\bturso\b/i },
+    { host: "render.com", topicHints: /\brender\b/i },
+    { host: "docs.github.com", topicHints: /\bgithub\b/i },
+    { host: "core.telegram.org", topicHints: /\btelegram\b/i },
+    { host: "ollama.com", topicHints: /\bollama\b/i },
+    { host: "ai.google.dev", topicHints: /\bgemini\b|\bgoogle\s+ai\b/i },
+    { host: "console.groq.com", topicHints: /\bgroq\b/i },
+    { host: "docs.tavily.com", topicHints: /\btavily\b/i },
+    { host: "npmjs.com", topicHints: /\bnpm\b|\bnode(?:\.?js)?\b/i },
+    { host: "pypi.org", topicHints: /\bpypi\b|\bpython\b/i },
+    { host: "ietf.org", topicHints: /\brfc\b|\bhttp\b|\bietf\b/i },
+    { host: "w3.org", topicHints: /\bw3c\b|\bhtml\b|\bcss\b|\baccessibility\b/i }
+];
+
+function matchesHost(hostname: string, targetHost: string): boolean {
+    return hostname === targetHost || hostname.endsWith(`.${targetHost}`);
+}
+
+export function classifySearchResultAuthority(
+    rawUrl: string,
+    query: string = ""
+): { isOfficial: boolean; authorityScore: number } {
+    try {
+        const parsed = new URL(rawUrl);
+        const hostname = parsed.hostname.toLowerCase();
+        const pathname = parsed.pathname.toLowerCase();
+
+        // Only recognize explicitly curated official documentation/release domains
+        // (do NOT assume arbitrary .org, .gov, or .edu domains are automatically authoritative).
+        const matched = RECOGNIZED_OFFICIAL_DOMAINS.find(entry => matchesHost(hostname, entry.host));
+        if (!matched) {
+            return { isOfficial: false, authorityScore: 0 };
+        }
+
+        let score = 3;
+        if (query && matched.topicHints.test(query)) {
+            score += 2;
+        }
+        if (/\/(?:downloads?|releases?|previous-releases|whatsnew|blog\/release|docs)(?:\/|$)/i.test(pathname)) {
+            score += 1;
+        }
+        return { isOfficial: true, authorityScore: score };
+    } catch {
+        return { isOfficial: false, authorityScore: 0 };
+    }
+}
+
+export function rankSearchResults(results: any[], query: string = ""): any[] {
+    if (!Array.isArray(results)) return [];
+    return [...results]
+        .map((res, idx) => {
+            const url = String(res?.url || "");
+            const { isOfficial, authorityScore } = classifySearchResultAuthority(url, query);
+            const parsedDate = res?.published_date ? Date.parse(String(res.published_date)) : NaN;
+            const timestamp = Number.isFinite(parsedDate) ? parsedDate : 0;
+            const tavilyScore = typeof res?.score === "number" && Number.isFinite(res.score) ? res.score : 0;
+            return {
+                res: { ...res, __isOfficial: isOfficial, __authorityScore: authorityScore },
+                idx,
+                authorityScore,
+                timestamp,
+                tavilyScore
+            };
+        })
+        .sort((a, b) => {
+            if (b.authorityScore !== a.authorityScore) return b.authorityScore - a.authorityScore;
+            if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+            if (b.tavilyScore !== a.tavilyScore) return b.tavilyScore - a.tavilyScore;
+            return a.idx - b.idx;
+        })
+        .map(item => item.res);
+}
+
+export function cleanSnippetText(rawText: string): string {
     if (!rawText) return "";
     let cleaned = rawText
         .replace(/^#+\s+/gm, "")
@@ -259,31 +344,41 @@ function cleanSnippetText(rawText: string): string {
         .trim();
 
     const sentences = cleaned.split(/(?<=[.!?])\s+/);
-    if (sentences.length > 2) {
-        cleaned = sentences.slice(0, 2).join(" ");
+    if (sentences.length > 5) {
+        cleaned = sentences.slice(0, 5).join(" ");
     }
-    if (cleaned.length > 250) {
-        cleaned = cleaned.substring(0, 247) + "...";
+    if (cleaned.length > 750) {
+        cleaned = cleaned.substring(0, 747) + "...";
     }
     return cleaned;
 }
 
-export function formatCleanSearchResults(data: any): string {
+export function formatCleanSearchResults(data: any, query: string = ""): string {
     if (!data) return "No relevant search results found.";
 
     let output = "🔍 *Latest Search Updates*\n\n";
 
-    if (data.answer) {
-        output += `💡 *Direct Answer*: ${cleanSnippetText(data.answer)}\n\n`;
-    }
-
     if (data.results && Array.isArray(data.results) && data.results.length > 0) {
-        data.results.forEach((res: any) => {
+        const rankedResults = rankSearchResults(data.results, query);
+        rankedResults.forEach((res: any) => {
             const title = (res.title || "Web Source").replace(/[\[\]]/g, "");
             const url = res.url || "#";
             const snippet = cleanSnippetText(res.content || "");
-            output += `• 📰 [${title}](${url})\n  ${snippet}\n\n`;
+            const officialTag = res.__isOfficial ? " [Official]" : "";
+            const metaParts: string[] = [];
+            if (res.published_date) {
+                metaParts.push(`Published: ${String(res.published_date).trim()}`);
+            }
+            if (typeof res.score === "number" && Number.isFinite(res.score)) {
+                metaParts.push(`Relevance: ${res.score.toFixed(2)}`);
+            }
+            const metaLine = metaParts.length > 0 ? `  _${metaParts.join(" | ")}_\n` : "";
+            output += `• 📰 [${title}](${url})${officialTag}\n${metaLine}  ${snippet}\n\n`;
         });
+    }
+
+    if (data.answer) {
+        output += `⚠️ *Unattributed Search Summary (not a source; do not cite or override primary sources)*:\n${cleanSnippetText(data.answer)}\n`;
     }
 
     return output.trim() || "No relevant search results found.";
@@ -303,7 +398,7 @@ export const webSearchTool = tool(
         console.log(`[Skill] Searching the web for: ${cleanQuery}`);
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
 
         try {
             const response = await fetch("https://api.tavily.com/search", {
@@ -316,7 +411,7 @@ export const webSearchTool = tool(
                     query: cleanQuery,
                     search_depth: "basic",
                     include_answer: true,
-                    max_results: 3,
+                    max_results: 6,
                 }),
                 signal: controller.signal
             });
@@ -328,11 +423,11 @@ export const webSearchTool = tool(
             }
 
             const data = await response.json();
-            return formatCleanSearchResults(data);
+            return formatCleanSearchResults(data, cleanQuery);
         } catch (error: any) {
             clearTimeout(timeoutId);
             if (error.name === "AbortError" || error.message?.includes("aborted")) {
-                console.warn(`[Skill] Web search timed out after 8s for query: "${query}"`);
+                console.warn(`[Skill] Web search timed out after 10s for query: "${query}"`);
                 return "Web search timed out or service unavailable. Continuing with available internal knowledge.";
             }
             console.error("[Skill] Web search error:", error.message);

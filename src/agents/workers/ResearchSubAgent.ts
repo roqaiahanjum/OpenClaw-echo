@@ -27,6 +27,71 @@ function parseRetrievedSources(text: string): RetrievedSource[] {
     return sources;
 }
 
+const REQUESTED_FIELD_PATTERNS: Array<{ label: string; requestRegex: RegExp; answerRegex: RegExp }> = [
+    {
+        label: "version",
+        requestRegex: /\b(?:version|release\s+number|latest\s+lts|exact\s+lts)\b/i,
+        answerRegex: /\bv?\d+\.\d+(?:\.\d+)?\b/i
+    },
+    {
+        label: "release date",
+        requestRegex: /\brelease\s+date\b|\breleased\s+on\b|\bwhen\s+(?:was|did).*\brelease/i,
+        answerRegex: /\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b/i
+    },
+    {
+        label: "codename",
+        requestRegex: /\bcodename\b|\bcode\s+name\b/i,
+        answerRegex: /\bcodename\b|\bcode\s+name\b/i
+    },
+    {
+        label: "LTS status",
+        requestRegex: /\blts\s+status\b|\blts\b/i,
+        answerRegex: /\blts\b|\blong[- ]term\s+support\b/i
+    },
+    {
+        label: "end of life",
+        requestRegex: /\b(?:eol|end[- ]of[- ]life|support\s+end)\b/i,
+        answerRegex: /\b(?:eol|end[- ]of[- ]life|maintenance\s+end|support\s+until)\b/i
+    },
+    {
+        label: "official source",
+        requestRegex: /\b(?:official\s+sources?|official\s+urls?|official\s+links?)\b/i,
+        answerRegex: /https?:\/\/[^\s)]+/i
+    }
+];
+
+export function extractRequestedFields(originalQuestion: string): string[] {
+    const text = String(originalQuestion || "").trim();
+    if (!text) return [];
+    // Only enforce explicit field checks when the user asks for structured/specific fields
+    const hasFieldIntent = /\b(?:provide|include|list|give|tell|return|show|exact|with|output|format|specify)\b/i.test(text);
+    if (!hasFieldIntent) return [];
+    return REQUESTED_FIELD_PATTERNS
+        .filter(f => f.requestRegex.test(text))
+        .map(f => f.label);
+}
+
+export function validateAnswerCompleteness(
+    answerText: string,
+    requestedFields: string[]
+): { complete: boolean; missingFields: string[] } {
+    if (!requestedFields || requestedFields.length === 0) {
+        return { complete: true, missingFields: [] };
+    }
+    const text = String(answerText || "");
+    const missingFields: string[] = [];
+    for (const label of requestedFields) {
+        const def = REQUESTED_FIELD_PATTERNS.find(f => f.label === label);
+        if (def && !def.answerRegex.test(text)) {
+            missingFields.push(label);
+        }
+    }
+    return {
+        complete: missingFields.length === 0,
+        missingFields
+    };
+}
+
 export function extractResearchSearchQuery(
     taskDescription: string,
     dialogueHistory?: any[]
@@ -121,6 +186,7 @@ export class ResearchSubAgent implements WorkerAgent {
             let toolSuccess = false;
             const toolStart = Date.now();
 
+            const originalQuestion = String(task.contextPayload?.originalPrompt || task.taskDescription || "").trim();
             const extractedQuery = extractResearchSearchQuery(task.taskDescription, task.contextPayload?.dialogueHistory);
             if (!extractedQuery) {
                 const executionTimeMs = Date.now() - startTime;
@@ -146,7 +212,7 @@ export class ResearchSubAgent implements WorkerAgent {
                 try {
                     if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
                     const searchPromise = Promise.resolve(webSearchTool.invoke({ query: searchQuery }));
-                    searchPromise.catch(() => {});
+                    searchPromise.catch(() => { });
                     const races: Promise<any>[] = [
                         searchPromise,
                         new Promise<never>((_, reject) => {
@@ -218,9 +284,15 @@ export class ResearchSubAgent implements WorkerAgent {
                         : "None (Cite no external URLs)";
 
                     const prompt = `You are ResearchSubAgent for OpenClaw Echo.
-Synthesize a factual answer for the research query: "${searchQuery}".
+Synthesize a factual answer that directly satisfies the user's ORIGINAL question and all requested output fields.
 
-Retrieved Web Search Findings (not independently claim-verified):
+Original User Question & Instructions:
+"${originalQuestion}"
+
+Search Query Used:
+"${searchQuery}"
+
+Retrieved Web Search Findings (ranked source-backed results first; not independently claim-verified):
 ${webResults}
 
 Knowledge Graph Context:
@@ -230,13 +302,14 @@ ALLOWED CITATIONS (You may ONLY cite URLs from this list):
 ${allowedUrlList}
 
 CRITICAL GROUNDING RULES:
-1. Answer ONLY from the text of the Retrieved Web Search Findings above, NOT from your own memory or training data.
-2. Copy names, version numbers, publication dates, and release status (e.g., LTS vs. Current/Stable) EXACTLY as they appear in the search findings. Never alter, abbreviate, or guess a person's name, version, or date.
-3. Prioritize official sources (such as official documentation, release blogs, or project websites like nodejs.org) over third-party articles whenever official sources appear in the findings.
-4. If the search findings do not clearly answer the question, or if two results disagree, say so explicitly and list the conflicting claims instead of picking one.
-5. Do NOT use Markdown tables (no '| col |' pipes) and do NOT use '###' headings in the answer body. Format cleanly with a short direct answer, single-asterisk bold labels (*Key Facts*), and concise bullet points (• ...).
-6. Do NOT repeat a sources section inside the body; sources will be appended once at the end under Sources.
-7. Do not invent facts, dates, or URLs, and avoid dangling citation numbers at the end of sentences.`;
+1. Answer ONLY from the text of the source-backed Retrieved Web Search Findings above, NOT from your own memory or training data. Treat any "Unattributed Search Summary" section only as a non-authoritative hint — never cite it or let it override source-backed results.
+2. Copy names, version numbers, publication dates, codenames, and release status (e.g., LTS vs. Current/Stable) EXACTLY as they appear in the search findings. Never alter, abbreviate, or guess a value.
+3. Prioritize recognized [Official] primary sources (official documentation, download, and release pages) over third-party articles whenever [Official] sources appear in the findings.
+4. Conflict resolution: If a newer [Official] primary source clearly disagrees with an older or third-party source, follow the newer [Official] source and briefly note the discrepancy. If two equally authoritative sources disagree, or if authority/publication dates are missing so the conflict cannot be resolved from the retrieved text, state the conflict explicitly and list both claims instead of guessing.
+5. Follow every requested output field and constraint in the Original User Question. If a requested field is NOT present in the search findings, state explicitly that it was not found in the retrieved sources — do NOT fabricate it or pad with unrelated release-cycle boilerplate.
+6. Do NOT use Markdown tables (no '| col |' pipes) and do NOT use '###' headings in the answer body. Format cleanly with a short direct answer, single-asterisk bold labels (*Key Facts*), and concise bullet points (• ...).
+7. Do NOT repeat a sources section inside the body; sources will be appended once at the end under Sources.
+8. Do not invent facts, dates, or URLs, and avoid dangling citation numbers at the end of sentences.`;
 
                     const synthController = new AbortController();
                     const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
@@ -259,7 +332,7 @@ CRITICAL GROUNDING RULES:
                             new SystemMessage("You are a specialized factual research agent."),
                             new HumanMessage(prompt)
                         ], "research_subagent", { signal: synthController.signal, reqId: task.taskId });
-                        invokePromise.catch(() => {});
+                        invokePromise.catch(() => { });
                         response = await Promise.race([
                             invokePromise,
                             timeoutPromise
@@ -329,6 +402,20 @@ CRITICAL GROUNDING RULES:
                     synthesis = synthesis.replace(/(?:\r?\n)+#{1,6}\s*Sources\s*$/gi, "").trim();
                     const sourcesBlock = "\n\n### Sources\n" + retrievedSources.map((s, idx) => `${idx + 1}. [${s.title}](${s.url})`).join("\n");
                     synthesis = synthesis + sourcesBlock;
+                }
+
+                // 4. Lightweight completeness check against explicitly requested fields in the original question
+                if (synthesisSucceeded) {
+                    const requestedFields = extractRequestedFields(originalQuestion);
+                    const completeness = validateAnswerCompleteness(synthesis, requestedFields);
+                    if (!completeness.complete) {
+                        const missingNotice = `\n\n⚠️ *Completeness Note*: Requested detail(s) not clearly found in retrieved sources: ${completeness.missingFields.join(", ")}. (No values were fabricated.)`;
+                        if (synthesis.includes("\n\n### Sources\n")) {
+                            synthesis = synthesis.replace("\n\n### Sources\n", `${missingNotice}\n\n### Sources\n`);
+                        } else {
+                            synthesis = synthesis + missingNotice;
+                        }
+                    }
                 }
             }
 
