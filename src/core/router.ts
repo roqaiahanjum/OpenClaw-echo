@@ -307,14 +307,16 @@ export class ModelRouter {
             logic = options.logic;
         }
         const controller = new AbortController();
+        const onParentAbort = () => controller.abort();
         if (options?.signal) {
             if (options.signal.aborted) {
                 throw new Error("Request aborted before starting provider");
             }
-            options.signal.addEventListener('abort', () => controller.abort(), { once: true });
+            options.signal.addEventListener('abort', onParentAbort, { once: true });
         }
 
         const tStart = Date.now();
+        try {
 
         if (candidate.provider === "gemini") {
             const apiKey =
@@ -336,7 +338,7 @@ export class ModelRouter {
                 model = model.bindTools(googleTools as any);
             }
 
-            let perProviderTimeoutMs = 25000;
+            let perProviderTimeoutMs = 18000;
             if (options?.perProviderTimeoutMap?.[candidate.id]) {
                 perProviderTimeoutMs = options.perProviderTimeoutMap[candidate.id];
             } else if (options?.providerTimeoutMs && !options?.primaryTimeoutMs) {
@@ -354,10 +356,20 @@ export class ModelRouter {
                 console.log(`[DIAG:${options.reqId}] 6. LLM request started (Provider: gemini, Model: ${candidate.modelName})`);
             }
             try {
+                const callPromise = model.invoke(messages, { signal: controller.signal });
+                callPromise.catch(() => {});
                 const result = await Promise.race([
-                    model.invoke(messages, { signal: controller.signal }),
+                    callPromise,
                     timeoutPromise
                 ]);
+                const hasToolCalls = Array.isArray((result as any)?.tool_calls) && (result as any).tool_calls.length > 0;
+                const rawContent = (result as any)?.content;
+                const hasText = typeof rawContent === "string"
+                    ? rawContent.trim().length > 0
+                    : (Array.isArray(rawContent) && rawContent.length > 0);
+                if (!hasToolCalls && !hasText) {
+                    throw new Error(`InvalidModelResponseError: Gemini (${candidate.modelName}) returned an empty response.`);
+                }
                 const latencyMs = Date.now() - tStart;
                 if (options?.reqId) {
                     console.log(`[DIAG:${options.reqId}] 7. LLM response received (Provider: gemini, Latency: ${latencyMs}ms)`);
@@ -411,8 +423,9 @@ export class ModelRouter {
             }
 
             const completionPromise = activeGroqClient.chat.completions.create(completionParams, { signal: controller.signal });
+            completionPromise.catch(() => {});
 
-            let perProviderTimeoutMs = 20000;
+            let perProviderTimeoutMs = 15000;
             if (options?.perProviderTimeoutMap?.[candidate.id]) {
                 perProviderTimeoutMs = options.perProviderTimeoutMap[candidate.id];
             } else if (candidate.id === "groq-fast" && options?.primaryTimeoutMs) {
@@ -437,11 +450,6 @@ export class ModelRouter {
                     completionPromise,
                     timeoutPromise
                 ]);
-                const latencyMs = Date.now() - tStart;
-                if (options?.reqId) {
-                    console.log(`[DIAG:${options.reqId}] 7. LLM response received (Provider: groq, Latency: ${latencyMs}ms)`);
-                }
-                console.log(`[StructuredLog] [Event:ModelCall] [Provider:groq] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Success]`);
             } catch (err: any) {
                 const latencyMs = Date.now() - tStart;
                 console.warn(`[StructuredLog] [Event:ModelCall] [Provider:groq] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Failed] [Error:${err.message}]`);
@@ -470,13 +478,24 @@ export class ModelRouter {
             }
 
             const textOutput = messageObj?.content || "";
+            if (toolCalls.length === 0 && !String(textOutput).trim()) {
+                const latencyMs = Date.now() - tStart;
+                const invalidErr = new Error(`InvalidModelResponseError: Groq (${candidate.modelName}) returned an empty response.`);
+                console.warn(`[StructuredLog] [Event:ModelCall] [Provider:groq] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Failed] [Error:${invalidErr.message}]`);
+                throw invalidErr;
+            }
+            const latencyMs = Date.now() - tStart;
+            if (options?.reqId) {
+                console.log(`[DIAG:${options.reqId}] 7. LLM response received (Provider: groq, Latency: ${latencyMs}ms)`);
+            }
+            console.log(`[StructuredLog] [Event:ModelCall] [Provider:groq] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Success]`);
             return new AIMessage({
                 content: textOutput,
                 tool_calls: toolCalls
             });
         } else if (candidate.provider === "ollama") {
             const formattedMessages = translateMessagesToGroq(messages);
-            let perProviderTimeoutMs = Number(process.env.OLLAMA_TIMEOUT_MS) || 120000;
+            let perProviderTimeoutMs = Number(process.env.OLLAMA_TIMEOUT_MS) || 45000;
             if (options?.perProviderTimeoutMap?.[candidate.id]) {
                 perProviderTimeoutMs = options.perProviderTimeoutMap[candidate.id];
             } else if (options?.providerTimeoutMs) {
@@ -517,14 +536,18 @@ export class ModelRouter {
                     return res.json();
                 });
 
+                fetchPromise.catch(() => {});
                 const response: any = await Promise.race([fetchPromise, timeoutPromise]);
                 const latencyMs = Date.now() - tStart;
+                const textOutput = response?.message?.content || response?.response || "";
+                if (!String(textOutput).trim()) {
+                    throw new Error(`InvalidModelResponseError: Ollama (${candidate.modelName}) returned an empty response.`);
+                }
                 if (options?.reqId) {
                     console.log(`[DIAG:${options.reqId}] 7. LLM response received (Provider: ollama, Latency: ${latencyMs}ms)`);
                 }
                 console.log(`[StructuredLog] [Event:ModelCall] [Provider:ollama] [Model:${candidate.modelName}] [LatencyMs:${latencyMs}] [Status:Success]`);
 
-                const textOutput = response?.message?.content || response?.response || "";
                 return new AIMessage({
                     content: textOutput,
                     tool_calls: []
@@ -538,6 +561,11 @@ export class ModelRouter {
             }
         } else {
             throw new Error(`Unsupported provider type: ${candidate.provider}`);
+        }
+        } finally {
+            if (options?.signal) {
+                options.signal.removeEventListener('abort', onParentAbort);
+            }
         }
     }
 
@@ -593,6 +621,24 @@ export class ModelRouter {
                 console.log(`[Router] Skipping model [${candidate.id}] — Currently in Cooldown.`);
                 continue;
             }
+            // Skip unconfigured cloud providers before consuming rate-limit budget
+            if (candidate.provider === "gemini") {
+                const hasGeminiKey = !!(process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || process.env.GEMINI_KEY);
+                if (!hasGeminiKey) {
+                    lastErrorMsg = "GOOGLE_API_KEY / GEMINI_API_KEY missing";
+                    continue;
+                }
+            }
+            if (candidate.provider === "groq") {
+                const isBackup = candidate.id === "groq-backup";
+                const hasGroqKey = isBackup
+                    ? !!(process.env.GROQ_BACKUP_API_KEY || process.env.GROQ_API_KEY || process.env.GROQ_KEY)
+                    : !!(process.env.GROQ_PRIMARY_API_KEY || process.env.GROQ_API_KEY || process.env.GROQ_KEY);
+                if (!hasGroqKey) {
+                    lastErrorMsg = "GROQ_API_KEY missing";
+                    continue;
+                }
+            }
             // Groq RPM rate limit check
             if (candidate.provider === "groq" && !this.checkGroqRateLimit()) {
                 console.log(`[Router] Skipping Groq — RPM limit approaching.`);
@@ -641,8 +687,20 @@ export class ModelRouter {
                     msg.includes("ResourceExhausted") ||
                     msg.includes("Too Many Requests");
 
+                const isOllamaUnreachable =
+                    candidate.provider === "ollama" && (
+                        msg.toLowerCase().includes("fetch failed") ||
+                        msg.includes("ECONNREFUSED") ||
+                        msg.includes("ENOTFOUND") ||
+                        msg.includes("ETIMEDOUT") ||
+                        msg.includes("ProviderTimeoutError")
+                    );
+
                 if (isModelUnavailable) {
                     console.warn(`[Router] ⚠️ Model [${candidate.modelName}] unavailable (not found/decommissioned). Cooling down model [${candidate.id}] and failing over.`);
+                    this.tripCircuitBreakerForModel(candidate.id);
+                } else if (isOllamaUnreachable) {
+                    console.warn(`[Router] ⚠️ Local Ollama unreachable (${msg}). Cooling down [${candidate.id}] so cloud/error path isn't blocked.`);
                     this.tripCircuitBreakerForModel(candidate.id);
                 } else if (isQuotaOrExhausted) {
                     this.tripCircuitBreakerForModel(candidate.id);
@@ -675,7 +733,7 @@ export class ModelRouter {
                     throw new Error("Request aborted by global timeout");
                 }
 
-                if (attempt >= maxRetries || this.isInFallbackMode()) {
+                if (attempt >= maxRetries || this.isInFallbackMode() || String(error?.message || "").includes("All upstream AI providers in waterfall loop failed")) {
                     console.error(`[Router] Waterfall exhausted (attempt ${attempt}/${maxRetries}, fallbackMode: ${this.isInFallbackMode()}).`);
                     return {
                         content: "⚠️ [System Alert] All upstream AI providers are currently unreachable. Please check network connectivity or API keys."
@@ -685,15 +743,19 @@ export class ModelRouter {
                 const waitMs = 500 * attempt;
                 console.log(`[Router] Retrying waterfall loop in ${waitMs}ms (attempt ${attempt}/${maxRetries})...`);
 
-                // Wait, checking for abort during sleep
-                await new Promise((resolve, reject) => {
+                // Wait, checking for abort during sleep (and cleaning up listener)
+                await new Promise<void>((resolve, reject) => {
                     if (options?.signal?.aborted) return reject(new Error("Request aborted by global timeout"));
-                    const timeoutId = setTimeout(resolve, waitMs);
+                    const onAbort = () => {
+                        clearTimeout(timeoutId);
+                        reject(new Error("Request aborted by global timeout"));
+                    };
+                    const timeoutId = setTimeout(() => {
+                        if (options?.signal) options.signal.removeEventListener('abort', onAbort);
+                        resolve();
+                    }, waitMs);
                     if (options?.signal) {
-                        options.signal.addEventListener('abort', () => {
-                            clearTimeout(timeoutId);
-                            reject(new Error("Request aborted by global timeout"));
-                        });
+                        options.signal.addEventListener('abort', onAbort, { once: true });
                     }
                 });
             }
@@ -739,16 +801,23 @@ export class ModelRouter {
             };
         }
 
+        const geminiCooldown = this.isModelInCooldown("gemini-flash") && this.isModelInCooldown("gemini-fallback");
+        const groqCooldown = this.isModelInCooldown("groq-fast") && this.isModelInCooldown("groq-backup");
+
         return {
             gemini: {
-                status: hasGemini ? "connected" : "error",
-                fallbackMode: this.isModelInCooldown("gemini-flash"),
-                details: hasGemini ? "Google Gemini Bridge Ready." : "GOOGLE_API_KEY missing."
+                status: !hasGemini ? "error" : (geminiCooldown ? "degraded" : "connected"),
+                fallbackMode: geminiCooldown,
+                details: !hasGemini
+                    ? "GOOGLE_API_KEY missing."
+                    : (geminiCooldown ? "Google Gemini temporarily in cooldown." : "Google Gemini Bridge Ready.")
             },
             groq: {
-                status: hasGroq ? "connected" : "offline",
-                fallbackMode: this.isModelInCooldown("groq-fast"),
-                details: hasGroq ? "Groq SDK Active." : "GROQ_API_KEY missing."
+                status: !hasGroq ? "offline" : (groqCooldown ? "degraded" : "connected"),
+                fallbackMode: groqCooldown,
+                details: !hasGroq
+                    ? "GROQ_API_KEY missing."
+                    : (groqCooldown ? "Groq temporarily in cooldown." : "Groq SDK Active.")
             },
             ollama: ollamaStatus
         };

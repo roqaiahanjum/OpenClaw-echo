@@ -67,14 +67,26 @@ export class BrowserSubAgent implements WorkerAgent {
 
             if (scrapeTool) {
                 let scrapeTimer: NodeJS.Timeout | undefined;
+                const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
+                let onScrapeAbort: (() => void) | undefined;
                 try {
-                    if (task.contextPayload?.signal?.aborted) throw new Error("FLOW_ABORTED");
-                    scrapeOutput = String(await Promise.race([
-                        scrapeTool.invoke({ url: targetUrl }),
+                    if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
+                    const scrapePromise = Promise.resolve(scrapeTool.invoke({ url: targetUrl }));
+                    scrapePromise.catch(() => {});
+                    const races: Promise<any>[] = [
+                        scrapePromise,
                         new Promise<never>((_, reject) => {
                             scrapeTimer = setTimeout(() => reject(new Error("scrape_website timed out after 20000ms")), 20000);
                         })
-                    ]));
+                    ];
+                    if (parentSig) {
+                        races.push(new Promise<never>((_, reject) => {
+                            onScrapeAbort = () => reject(new Error("FLOW_ABORTED"));
+                            parentSig.addEventListener("abort", onScrapeAbort, { once: true });
+                        }));
+                    }
+                    scrapeOutput = String(await Promise.race(races));
+                    if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
                     const headerMatch = scrapeOutput.match(/^Scraped content from [^\n]+\((\d+)\s+characters\):\s*\r?\n\r?\n([\s\S]*)$/i);
                     const extractedBody = (headerMatch ? headerMatch[2] : scrapeOutput)
                         .replace(/\r?\n\r?\n\[Content truncated for context safety\]\s*$/i, "")
@@ -94,13 +106,14 @@ export class BrowserSubAgent implements WorkerAgent {
                     }
                 } catch (e: any) {
                     const errMsg = String(e?.message || e);
-                    if (task.contextPayload?.signal?.aborted || errMsg.includes("FLOW_ABORTED") || errMsg.includes("Request aborted")) {
+                    if (parentSig?.aborted || errMsg.includes("FLOW_ABORTED") || errMsg.includes("Request aborted")) {
                         throw new Error("FLOW_ABORTED");
                     }
                     scrapeOutput = `Scrape tool error: ${errMsg}`;
                     toolSuccess = false;
                 } finally {
                     if (scrapeTimer) clearTimeout(scrapeTimer);
+                    if (parentSig && onScrapeAbort) parentSig.removeEventListener("abort", onScrapeAbort);
                 }
             } else {
                 scrapeOutput = "scrape_website tool is not registered in SkillRegistry.";
@@ -142,11 +155,13 @@ Summarize the core concepts, syntax patterns, or architectural best practices in
 
                     let response: any;
                     try {
+                        const invokePromise = router.invoke([
+                            new SystemMessage("You are a specialized browser intelligence subagent."),
+                            new HumanMessage(prompt)
+                        ], "browser_subagent", { signal: synthController.signal, reqId: task.taskId });
+                        invokePromise.catch(() => {});
                         response = await Promise.race([
-                            router.invoke([
-                                new SystemMessage("You are a specialized browser intelligence subagent."),
-                                new HumanMessage(prompt)
-                            ], "browser_subagent", { signal: synthController.signal, reqId: task.taskId }),
+                            invokePromise,
                             timeoutPromise
                         ]);
                     } finally {
@@ -189,12 +204,13 @@ Summarize the core concepts, syntax patterns, or architectural best practices in
 ${synthesis.trim()}`
 : `⚠️ [BrowserSubAgent Partial - Failed retrieving ${targetUrl}]: ${scrapeOutput}`;
 
-            const isVerified = toolSuccess && synthesisSucceeded;
+            // Page retrieval and LLM synthesis do not independently verify factual claims.
+            const claimsVerified = false;
             const verificationReason = !toolSuccess
-                ? "Webpage browsing, content validation, or SSRF validation failed"
+                ? "Page retrieval/validation failed (SSRF, fetch, empty, or JS-only page); synthesis skipped; factual claims not verified"
                 : synthesisSucceeded
-                    ? "Webpage browsed and content synthesized successfully"
-                    : "Raw scraped content returned without verified LLM synthesis (fallback mode)";
+                    ? "Page retrieval succeeded; LLM synthesis succeeded; factual claims not independently verified"
+                    : "Page retrieval succeeded; LLM synthesis failed or unavailable (raw fallback shown); factual claims not verified";
 
             return {
                 taskId: task.taskId,
@@ -202,7 +218,7 @@ ${synthesis.trim()}`
                 status: toolSuccess ? "SUCCESS" : "FAILED",
                 toolName: "scrape_website",
                 toolOutput: scrapeOutput,
-                verified: isVerified,
+                verified: claimsVerified,
                 verificationReason,
                 resultData,
                 error: toolSuccess ? undefined : scrapeOutput,

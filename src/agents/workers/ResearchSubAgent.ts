@@ -6,13 +6,13 @@ import { ModelRouter } from "../../core/router";
 import { SystemMessage, HumanMessage } from "@langchain/core/messages";
 import { ToolExecutionContract } from "../../core/toolExecutionContract";
 
-interface VerifiedSource {
+interface RetrievedSource {
     title: string;
     url: string;
 }
 
-function parseVerifiedSources(text: string): VerifiedSource[] {
-    const sources: VerifiedSource[] = [];
+function parseRetrievedSources(text: string): RetrievedSource[] {
+    const sources: RetrievedSource[] = [];
     const seenUrls = new Set<string>();
     const linkRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
     let match;
@@ -50,6 +50,7 @@ export function extractResearchSearchQuery(
     }
 
     let searchQuery = raw;
+    const hadQuestionMark = /\?\s*$/.test(raw);
     // Strip leading research verb and trailing polite/source clauses WITHOUT breaking on dots inside "Node.js", "v22.12.0", etc.
     searchQuery = searchQuery
         .replace(/^(?:please\s+)?(?:re?search(?:\s+(?:the\s+)?(?:web|internet|online))?(?:\s+for|\s+about|\s+on|\s+into)?|look\s+up|search(?:\s+(?:the\s+)?(?:web|internet|online))?(?:\s+for)?|find(?:\s+information)?(?:\s+on|\s+about)?|what\s+is|who\s+is|tell\s+me\s+about)\s+/i, "")
@@ -63,10 +64,13 @@ export function extractResearchSearchQuery(
 
     // Resolve contextual follow-ups ONLY for explicit follow-up phrases or standalone anaphoric pronouns
     // (NOT determiners like "this project" or "this release", and NOT arbitrary 2-word topics like "Node.js LTS")
-    const isExplicitFollowUp = /^(?:tell me more|more details|more info|more information|elaborate|expand on|explain more|what about|how about|and what about|and how about)\b/i.test(searchQuery);
-    const hasStandaloneAnaphora = /\b(?:that|this)\s*(?:$|[?.!,;:]|\b(?:is|was|are|were|work|works|worked|mean|means|does|do|did|in|on|for|to|with|from|about|please|now|vs|versus|and|or)\b)|\b(?:it|them|those|the\s+former|the\s+latter)\b/i.test(searchQuery);
+    const isExpandFollowUp = /^(?:tell me more|more details|more info|more information|elaborate|expand on|explain more)\b/i.test(searchQuery);
+    const isWhatHowAbout = /^(?:(?:and\s+)?(?:what|how)\s+about)\b/i.test(searchQuery);
+    const standalonePronounTest = /\b(?:it|them|those|the\s+former|the\s+latter)\b|\b(?:this|that)(?=$|[?.!,;:]|\s+(?:is|was|are|were|work|works|worked|mean|means|does|do|did|in|on|for|to|with|from|about|please|now|vs|versus|and|or)\b)/i;
+    const standalonePronounReplace = /\b(?:it|them|those|the\s+former|the\s+latter)\b|\b(?:this|that)(?=$|[?.!,;:]|\s+(?:is|was|are|were|work|works|worked|mean|means|does|do|did|in|on|for|to|with|from|about|please|now|vs|versus|and|or)\b)/gi;
+    const hasStandaloneAnaphora = standalonePronounTest.test(searchQuery);
 
-    if ((isExplicitFollowUp || hasStandaloneAnaphora) && Array.isArray(dialogueHistory) && dialogueHistory.length > 0) {
+    if ((isExpandFollowUp || isWhatHowAbout || hasStandaloneAnaphora) && Array.isArray(dialogueHistory) && dialogueHistory.length > 0) {
         const lastTurn = dialogueHistory[dialogueHistory.length - 1];
         const lastUser = typeof lastTurn === "string" ? lastTurn : (lastTurn?.user || "");
         if (lastUser) {
@@ -75,13 +79,29 @@ export function extractResearchSearchQuery(
                 .replace(/[?.!]+$/, "")
                 .trim();
             if (cleanPrior) {
-                const cleanedFollowUp = searchQuery
-                    .replace(/^(?:tell me more|more details|more info|more information|elaborate|expand on|explain more)\s*/i, "")
-                    .replace(/\b(?:it|them|those)\b/gi, "")
-                    .replace(/\b(?:this|that)\s*(?=$|[?.!,;:]|\b(?:is|was|are|were|work|works|worked|mean|means|does|do|did|in|on|for|to|with|from|about|please|now|vs|versus|and|or)\b)/gi, "")
-                    .replace(/\s{2,}/g, " ")
-                    .trim();
-                searchQuery = `${cleanPrior}${cleanedFollowUp ? " " + cleanedFollowUp : ""}`.trim();
+                if (isExpandFollowUp) {
+                    const remainder = searchQuery
+                        .replace(/^(?:tell me more|more details|more info|more information|elaborate|expand on|explain more)(?:\s+(?:about|on))?\s*/i, "")
+                        .replace(standalonePronounReplace, "")
+                        .replace(/\s{2,}/g, " ")
+                        .trim();
+                    searchQuery = remainder ? `${cleanPrior} ${remainder}`.trim() : cleanPrior;
+                } else if (hasStandaloneAnaphora) {
+                    // Replace the standalone pronoun in place so "What about that?" -> "What about Docker?"
+                    searchQuery = searchQuery
+                        .replace(standalonePronounReplace, cleanPrior)
+                        .replace(/\s{2,}/g, " ")
+                        .trim();
+                    if (hadQuestionMark && !searchQuery.endsWith("?")) {
+                        searchQuery = `${searchQuery}?`;
+                    }
+                } else if (isWhatHowAbout) {
+                    // Explicit topic follow-up without pronoun, e.g. "What about security?" -> "Docker security"
+                    const followUpTopic = searchQuery
+                        .replace(/^(?:and\s+)?(?:what|how)\s+about\s+/i, "")
+                        .trim();
+                    searchQuery = followUpTopic ? `${cleanPrior} ${followUpTopic}`.trim() : cleanPrior;
+                }
             }
         }
     }
@@ -121,23 +141,40 @@ export class ResearchSubAgent implements WorkerAgent {
             let isErrorSnippet = false;
             if (webSearchTool) {
                 let searchTimer: NodeJS.Timeout | undefined;
+                const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
+                let onParentAbort: (() => void) | undefined;
                 try {
-                    if (task.contextPayload?.signal?.aborted) throw new Error("FLOW_ABORTED");
-                    webResults = String(await Promise.race([
-                        webSearchTool.invoke({ query: searchQuery }),
+                    if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
+                    const searchPromise = Promise.resolve(webSearchTool.invoke({ query: searchQuery }));
+                    searchPromise.catch(() => {});
+                    const races: Promise<any>[] = [
+                        searchPromise,
                         new Promise<never>((_, reject) => {
                             searchTimer = setTimeout(() => reject(new Error("Web search timed out after 20000ms")), 20000);
                         })
-                    ]));
+                    ];
+                    if (parentSig) {
+                        races.push(new Promise<never>((_, reject) => {
+                            onParentAbort = () => reject(new Error("FLOW_ABORTED"));
+                            parentSig.addEventListener("abort", onParentAbort, { once: true });
+                        }));
+                    }
+                    webResults = String(await Promise.race(races));
+                    if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
                     isErrorSnippet = /^(?:Warning: TAVILY_API_KEY|Web search error:|Web search service returned status |Web search timed out|web_search tool is not registered)/i.test(webResults.trim()) ||
-                                     webResults.includes("is not configured in environment variables");
+                        webResults.includes("is not configured in environment variables");
                     toolSuccess = !isErrorSnippet && webResults.length > 50;
                 } catch (e: any) {
-                    webResults = `Web search error: ${e.message}`;
+                    const errMsg = String(e?.message || e);
+                    if (parentSig?.aborted || errMsg.includes("FLOW_ABORTED") || errMsg.includes("Request aborted")) {
+                        throw new Error("FLOW_ABORTED");
+                    }
+                    webResults = `Web search error: ${errMsg}`;
                     isErrorSnippet = true;
                     toolSuccess = false;
                 } finally {
                     if (searchTimer) clearTimeout(searchTimer);
+                    if (parentSig && onParentAbort) parentSig.removeEventListener("abort", onParentAbort);
                 }
             } else {
                 webResults = "web_search tool is not registered in registry.";
@@ -164,7 +201,7 @@ export class ResearchSubAgent implements WorkerAgent {
                 graphResults = "";
             }
 
-            const verifiedSources = parseVerifiedSources(webResults);
+            const retrievedSources = parseRetrievedSources(webResults);
             let synthesis = "";
             let synthesisSucceeded = false;
             let synthesisFallbackNotice = "";
@@ -176,14 +213,14 @@ export class ResearchSubAgent implements WorkerAgent {
 
             if (!router.isInFallbackMode() && toolSuccess) {
                 try {
-                    const allowedUrlList = verifiedSources.length > 0 
-                        ? verifiedSources.map(s => `- [${s.title}](${s.url})`).join("\n")
+                    const allowedUrlList = retrievedSources.length > 0
+                        ? retrievedSources.map(s => `- [${s.title}](${s.url})`).join("\n")
                         : "None (Cite no external URLs)";
 
                     const prompt = `You are ResearchSubAgent for OpenClaw Echo.
 Synthesize a factual answer for the research query: "${searchQuery}".
 
-Verified Web Search Findings:
+Retrieved Web Search Findings (not independently claim-verified):
 ${webResults}
 
 Knowledge Graph Context:
@@ -193,7 +230,7 @@ ALLOWED CITATIONS (You may ONLY cite URLs from this list):
 ${allowedUrlList}
 
 CRITICAL GROUNDING RULES:
-1. Answer ONLY from the text of the Verified Web Search Findings above, NOT from your own memory or training data.
+1. Answer ONLY from the text of the Retrieved Web Search Findings above, NOT from your own memory or training data.
 2. Copy names, version numbers, publication dates, and release status (e.g., LTS vs. Current/Stable) EXACTLY as they appear in the search findings. Never alter, abbreviate, or guess a person's name, version, or date.
 3. Prioritize official sources (such as official documentation, release blogs, or project websites like nodejs.org) over third-party articles whenever official sources appear in the findings.
 4. If the search findings do not clearly answer the question, or if two results disagree, say so explicitly and list the conflicting claims instead of picking one.
@@ -218,11 +255,13 @@ CRITICAL GROUNDING RULES:
 
                     let response: any;
                     try {
+                        const invokePromise = router.invoke([
+                            new SystemMessage("You are a specialized factual research agent."),
+                            new HumanMessage(prompt)
+                        ], "research_subagent", { signal: synthController.signal, reqId: task.taskId });
+                        invokePromise.catch(() => {});
                         response = await Promise.race([
-                            router.invoke([
-                                new SystemMessage("You are a specialized factual research agent."),
-                                new HumanMessage(prompt)
-                            ], "research_subagent", { signal: synthController.signal, reqId: task.taskId }),
+                            invokePromise,
                             timeoutPromise
                         ]);
                     } finally {
@@ -265,14 +304,14 @@ CRITICAL GROUNDING RULES:
                 synthesis = synthesis.replace(/(\.|\?|!)\s+\d{1,2}\s*$/gm, "$1");
                 synthesis = synthesis.replace(/\s+\d{1,2}\s*$/gm, "");
 
-                // 2. Validate all URLs in synthesis against verifiedSources whitelist
-                const allowedUrls = new Set(verifiedSources.map(s => s.url));
+                // 2. Validate all URLs in synthesis against retrievedSources whitelist (URL provenance check only, not factual claim verification)
+                const allowedUrls = new Set(retrievedSources.map(s => s.url));
                 const urlRegex = /https?:\/\/[^\s)\]'"]+/g;
                 const foundUrls = synthesis.match(urlRegex) || [];
 
                 for (const rawUrl of foundUrls) {
                     if (!allowedUrls.has(rawUrl)) {
-                        console.warn(`[ResearchSubAgent] Stripping unverified/hallucinated URL: ${rawUrl}`);
+                        console.warn(`[ResearchSubAgent] Stripping unretrieved/hallucinated URL: ${rawUrl}`);
                         synthesis = synthesis.split(rawUrl).join("");
                     }
                 }
@@ -280,15 +319,15 @@ CRITICAL GROUNDING RULES:
                 // Clean up empty markdown links caused by stripped URLs
                 synthesis = synthesis.replace(/\[([^\]]+)\]\(\s*\)/g, "$1");
 
-                // 3. Ensure each verified source appears once under a single ### Sources block
-                if (verifiedSources.length > 0) {
+                // 3. Ensure each retrieved source appears once under a single ### Sources block
+                if (retrievedSources.length > 0) {
                     synthesis = synthesis.replace(
                         /(?:\r?\n)+(?:#{1,6}\s*|\*\*)?(?:verified\s+)?(?:sources|references)(?:\s*:|\*\*:?)?\s*(?:\r?\n)+[\s\S]*$/i,
                         ""
                     ).trim();
                     // Guard against duplicate inline heading left behind
                     synthesis = synthesis.replace(/(?:\r?\n)+#{1,6}\s*Sources\s*$/gi, "").trim();
-                    const sourcesBlock = "\n\n### Sources\n" + verifiedSources.map((s, idx) => `${idx + 1}. [${s.title}](${s.url})`).join("\n");
+                    const sourcesBlock = "\n\n### Sources\n" + retrievedSources.map((s, idx) => `${idx + 1}. [${s.title}](${s.url})`).join("\n");
                     synthesis = synthesis + sourcesBlock;
                 }
             }
@@ -301,15 +340,18 @@ CRITICAL GROUNDING RULES:
                 executionStatus: toolSuccess ? "SUCCESS" : "FAILED",
                 durationMs: executionTimeMs,
                 errorCategory: toolSuccess ? "NONE" : ToolExecutionContract.categorizeError(webResults),
-                details: toolSuccess ? `Synthesized ${synthesis.length} chars with ${verifiedSources.length} verified sources` : webResults
+                details: toolSuccess
+                    ? `Source retrieval succeeded (${retrievedSources.length} retrieved URL(s)); synthesis ${synthesisSucceeded ? "succeeded" : "fell back to raw results"} (${synthesis.length} chars); claims not independently verified`
+                    : webResults
             });
 
-            const isVerified = toolSuccess && synthesisSucceeded;
+            // Source retrieval and LLM synthesis do not independently verify factual claims.
+            const claimsVerified = false;
             const verificationReason = !toolSuccess
-                ? "Web search API unavailable or returned empty result"
+                ? "Source retrieval failed (web search unavailable or returned empty/error result); synthesis skipped; factual claims not verified"
                 : synthesisSucceeded
-                    ? `Web search gathered ${verifiedSources.length} verified sources and synthesized grounded response`
-                    : "Raw search results returned without verified LLM synthesis (fallback mode)";
+                    ? `Source retrieval succeeded (${retrievedSources.length} retrieved URL(s)); LLM synthesis succeeded; factual claims not independently verified`
+                    : `Source retrieval succeeded (${retrievedSources.length} retrieved URL(s)); LLM synthesis failed or unavailable (raw fallback shown); factual claims not verified`;
 
             return {
                 taskId: task.taskId,
@@ -317,12 +359,12 @@ CRITICAL GROUNDING RULES:
                 status: toolSuccess ? "SUCCESS" : "FAILED",
                 toolName: "web_search",
                 toolOutput: webResults,
-                verified: isVerified,
+                verified: claimsVerified,
                 verificationReason,
-                resultData: toolSuccess 
-                    ? synthesis.trim() 
+                resultData: toolSuccess
+                    ? synthesis.trim()
                     : (isErrorSnippet
-                        ? `⚠️ [ResearchSubAgent Execution Error]: Search tool returned an error: ${webResults}` 
+                        ? `⚠️ [ResearchSubAgent Execution Error]: Search tool returned an error: ${webResults}`
                         : `No live web search results found for this query.`),
                 error: toolSuccess ? undefined : webResults,
                 executionTimeMs
