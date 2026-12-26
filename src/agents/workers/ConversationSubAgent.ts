@@ -69,11 +69,14 @@ export class ConversationSubAgent implements WorkerAgent {
             const router = ModelRouter.getInstance();
 
             try {
+                const localTzLabel = parsedContext.timezone || "Asia/Kolkata (IST)";
                 const systemPrompt = `You are OpenClaw Echo, an intelligent, helpful, and articulate autonomous AI assistant.
 Respond to the user naturally, accurately, and thoughtfully, grounded in the verified conversation context and dialogue history.
 
 Context:
-- Timestamp: ${parsedContext.timestamp || new Date().toISOString()}
+- Local Time (${localTzLabel}):
+${parsedContext.localTime || "Unavailable"}
+- UTC ISO Timestamp: ${parsedContext.timestamp || new Date().toISOString()}
 - System Identity: ${parsedContext.system || "OpenClaw Echo"}
 - Memory Facts Count: ${parsedContext.matchedFactsCount ?? 0}
 ${parsedContext.sampleFacts && parsedContext.sampleFacts.length > 0 ? `- Known user facts: ${parsedContext.sampleFacts.join("; ")}` : ""}
@@ -83,6 +86,8 @@ ${parsedContext.recentQuestions ? `=== Recent Questions Asked by User ===\n${par
 ${task.contextPayload?.context ? `=== Memory Context ===\n${task.contextPayload.context}\n` : ""}
 
 Guidelines:
+0. Timezone Accuracy:
+   - Always report local time using the configured timezone (${localTzLabel}) from the Local Time block above. Never confuse the UTC ISO Timestamp with local time or label UTC time as ${localTzLabel}.
 1. Direct & Relevant Answers:
    - Answer the user's actual question directly and immediately.
    - For educational or conceptual questions (e.g. "Explain X in simple words"), provide a clear, intuitive, and easy-to-understand explanation using accessible analogies.
@@ -109,8 +114,9 @@ Guidelines:
                 ];
 
                 const llmResponse: any = await router.invokeWithRetry(messages, "simple", {
-                    reqId: task.taskId
-                });
+                    reqId: task.taskId,
+                    signal: task.contextPayload?.signal
+                }, 1);
 
                 responseText = (llmResponse.content as string) || "Hello! I am OpenClaw Echo, your autonomous multi-agent AI assistant. How can I help you today?";
             } catch (llmErr: any) {

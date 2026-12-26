@@ -168,6 +168,66 @@ export function classifyUserIntent(input: string, contextTurns?: Array<{ user: s
         };
     }
 
+    // Local clock queries (date, time, timezone) MUST use get_current_time, never web_search
+    if (/\b(what'?s?\s+(?:the\s+)?time|what time|current time|what is the time|tell me the time|time is it|time now|current ist|time in (?:india|kolkata|ist|utc|gmt|[a-z]+\/[a-z_]+)|what'?s?\s+today'?s date|today'?s date|date today|current date|what is the date|date and time|date,\s*time|time and date|timezone|time zone|utc offset|what day is it)\b/i.test(trimmed)) {
+        const ianaMatch = trimmed.match(/\b([A-Za-z]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?)\b/);
+        const utcMatch = /\bin\s+(utc|gmt)\b/i.test(trimmed);
+        const requestedTimeZone = ianaMatch ? ianaMatch[1] : (utcMatch ? "UTC" : undefined);
+        return {
+            intent: "GENERAL_TOOL",
+            primaryAgent: "conversation",
+            reason: "Date/time/timezone query routed directly to local get_current_time tool.",
+            targetAgents: ["conversation"],
+            confidence: 0.99,
+            meta: requestedTimeZone
+                ? { localTool: "get_current_time", timeZone: requestedTimeZone }
+                : { localTool: "get_current_time" }
+        };
+    }
+
+    // Architecture visualization requests MUST route directly to visualize_architecture tool
+    if (
+        (/\b(visualize|visualise|show|draw|generate|create|render|display)\b.*\b(architecture|mermaid|diagram)\b/i.test(trimmed) ||
+         /\b(architecture diagram|mermaid diagram|system architecture|project architecture|openclaw echo architecture)\b/i.test(trimmed)) &&
+        !/\b(\.ts|\.js|\.py|script|function)\b/i.test(trimmed)
+    ) {
+        return {
+            intent: "GENERAL_TOOL",
+            primaryAgent: "conversation",
+            reason: "Architecture visualization request routed directly to visualize_architecture tool.",
+            targetAgents: ["conversation"],
+            confidence: 0.99,
+            meta: { localTool: "visualize_architecture" }
+        };
+    }
+
+    // Multi-step Research + Memory Save/Retrieve workflow MUST route to PlannerSubAgent
+    // (must run BEFORE the single-agent RESEARCH_ONLY rule so words like "latest" do not drop save/retrieve steps)
+    const hasCompoundSearch = /\b(search|research|find|look\s+up|latest)\b/i.test(trimmed);
+    const hasSaveDirective = /\b(save_knowledge|save\s+(?:the\s+|this\s+|it|that\s+)?(?:summary|result|findings|info|information)?|store\s+(?:the\s+|this\s+|it|that\s+)?)\b/i.test(trimmed);
+    const hasRetrieveDirective = /\b(get_all_knowledge|retrieve\s+(?:it|the|that|from)|confirm\s+that\s+the\s+retrieved|verify\s+(?:the\s+)?retrieved)\b/i.test(trimmed);
+    if (hasCompoundSearch && (hasSaveDirective || hasRetrieveDirective)) {
+        return {
+            intent: "MULTI_AGENT",
+            primaryAgent: "planner",
+            reason: "Multi-step request combining web research and persistent memory save/retrieve routed to PlannerSubAgent.",
+            targetAgents: ["planner", "research", "memory"],
+            confidence: 0.98,
+            meta: { workflow: "research_save_retrieve" }
+        };
+    }
+
+    // Current-events / time-sensitive queries always search (unless greeting, local clock, or multi-step workflow handled above)
+    if (/\b(present|current|currently|latest|now|today|this year|2026|who is the|who are the)\b/i.test(trimmed)) {
+        return {
+            intent: "RESEARCH_ONLY",
+            primaryAgent: "research",
+            reason: "Current-events or time-sensitive query requires live web research.",
+            targetAgents: ["research"],
+            confidence: 0.95
+        };
+    }
+
     // B. Check for explicit memory operations (user facts, saved info, history questions)
     if (EXPLICIT_MEMORY_PATTERNS.some(p => p.test(lower))) {
         return {

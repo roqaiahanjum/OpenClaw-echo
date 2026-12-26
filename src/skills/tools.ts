@@ -291,12 +291,16 @@ export function formatCleanSearchResults(data: any): string {
 
 export const webSearchTool = tool(
     async ({ query }: { query: string }) => {
+        const cleanQuery = (query || "").trim();
+        if (!cleanQuery) {
+            return "Web search error: query cannot be empty.";
+        }
         const apiKey = process.env.TAVILY_API_KEY;
         if (!apiKey) {
             return "Warning: TAVILY_API_KEY is not configured in environment variables. Web search is currently disabled.";
         }
 
-        console.log(`[Skill] Searching the web for: ${query}`);
+        console.log(`[Skill] Searching the web for: ${cleanQuery}`);
 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 8000);
@@ -309,7 +313,7 @@ export const webSearchTool = tool(
                 },
                 body: JSON.stringify({
                     api_key: apiKey,
-                    query: query,
+                    query: cleanQuery,
                     search_depth: "basic",
                     include_answer: true,
                     max_results: 3,
@@ -355,12 +359,12 @@ export const localFileSystemTool = tool(
             const realWorkspace = await fs.realpath(workspaceRoot).catch(() => workspaceRoot);
             const resolvedPath = targetPath ? path.resolve(workspaceRoot, targetPath) : workspaceRoot;
 
-            if (!resolvedPath.startsWith(workspaceRoot)) {
+            if (resolvedPath !== workspaceRoot && !resolvedPath.startsWith(workspaceRoot + path.sep)) {
                 return "Safety Violation: Path is outside the workspace root.";
             }
 
             const realResolved = await fs.realpath(resolvedPath).catch(() => null);
-            if (realResolved && !realResolved.startsWith(realWorkspace)) {
+            if (realResolved && realResolved !== realWorkspace && !realResolved.startsWith(realWorkspace + path.sep)) {
                 return "Safety Violation: Symlink path escape detected.";
             }
 
@@ -431,7 +435,7 @@ export const writeSandboxFileTool = tool(
             const parentDir = path.dirname(targetPath);
             await fs.mkdir(parentDir, { recursive: true });
             const realParent = await fs.realpath(parentDir).catch(() => parentDir);
-            if (!realParent.startsWith(realSandbox)) {
+            if (realParent !== realSandbox && !realParent.startsWith(realSandbox + path.sep)) {
                 console.warn(`[StructuredLog] [Event:ToolResult] [Tool:write_sandbox_file] [Status:SecurityViolation] [Reason:SymlinkEscape]`);
                 return "Safety Violation: Symlink path escape detected.";
             }
@@ -447,7 +451,7 @@ export const writeSandboxFileTool = tool(
 
             // Real target symlink check
             const realTarget = await fs.realpath(targetPath).catch(() => null);
-            if (!realTarget || !realTarget.startsWith(realSandbox)) {
+            if (!realTarget || (realTarget !== realSandbox && !realTarget.startsWith(realSandbox + path.sep))) {
                 await fs.unlink(targetPath).catch(() => {});
                 console.warn(`[StructuredLog] [Event:ToolResult] [Tool:write_sandbox_file] [Status:SecurityViolation] [Reason:SymlinkEscape]`);
                 return "Safety Violation: Symlink path escape detected.";
@@ -475,16 +479,73 @@ export const writeSandboxFileTool = tool(
 
 /**
  * Clock/Time Tool (The Chronometer)
- * Returns the current date, time, and timezone.
+ * Returns the current date, time, timezone name, and UTC offset in Asia/Kolkata using the Node.js system clock.
  */
+export function formatSystemTime(now: Date = new Date(), timeZone: string = "Asia/Kolkata"): string {
+    const cleanTimeZone = String(timeZone || "").trim() || "Asia/Kolkata";
+    // Validate IANA timezone explicitly before formatting (throws RangeError on invalid zone)
+    new Intl.DateTimeFormat("en-IN", { timeZone: cleanTimeZone });
+
+    const dateFormatter = new Intl.DateTimeFormat("en-IN", {
+        timeZone: cleanTimeZone,
+        weekday: "long",
+        year: "numeric",
+        month: "long",
+        day: "numeric"
+    });
+    const timeFormatter = new Intl.DateTimeFormat("en-IN", {
+        timeZone: cleanTimeZone,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: true
+    });
+    const tzNameParts = new Intl.DateTimeFormat("en-IN", {
+        timeZone: cleanTimeZone,
+        timeZoneName: "shortOffset"
+    }).formatToParts(now);
+    const offsetRaw = tzNameParts.find(p => p.type === "timeZoneName")?.value || "GMT";
+    // Normalize GMT -> UTC+00:00 and GMT+5:30 -> UTC+05:30
+    const offsetMatch = offsetRaw.match(/^GMT(?:([+-])(\d{1,2})(?::?(\d{2}))?)?$/i);
+    let utcOffset: string;
+    if (offsetMatch) {
+        if (!offsetMatch[1]) {
+            utcOffset = "UTC+00:00";
+        } else {
+            utcOffset = `UTC${offsetMatch[1]}${offsetMatch[2].padStart(2, "0")}:${(offsetMatch[3] || "00").padStart(2, "0")}`;
+        }
+    } else {
+        utcOffset = offsetRaw.replace(/^GMT/i, "UTC");
+    }
+
+    const formattedTime = timeFormatter.format(now).replace(/\b(am|pm)\b/gi, m => m.toUpperCase());
+    const tzLabel = cleanTimeZone === "Asia/Kolkata" ? "Asia/Kolkata (IST)" : cleanTimeZone;
+
+    return [
+        `Current Date: ${dateFormatter.format(now)}`,
+        `Current Time: ${formattedTime}`,
+        `Timezone: ${tzLabel}`,
+        `UTC Offset: ${utcOffset}`,
+        `ISO Timestamp: ${now.toISOString()}`
+    ].join("\n");
+}
+
 export const currentTimeTool = tool(
-    async () => {
-        const now = new Date();
-        return `Current System Time: ${now.toISOString()} | Local: ${now.toString()}`;
+    async ({ timeZone }: { timeZone?: string } = {}) => {
+        const defaultTz = process.env.DEFAULT_TIMEZONE?.trim() || "Asia/Kolkata";
+        const requestedTz = typeof timeZone === "string" && timeZone.trim() ? timeZone.trim() : defaultTz;
+        try {
+            return formatSystemTime(new Date(), requestedTz);
+        } catch {
+            return `Invalid timezone '${requestedTz}'. Please provide a valid IANA timezone name (e.g., Asia/Kolkata, UTC, America/New_York, Europe/London).`;
+        }
     },
     {
         name: "get_current_time",
-        description: "Returns the current local and ISO date and time. Useful when answering temporal questions.",
+        description: "Returns the current date, time, timezone name, and UTC offset from the Node.js system clock. Defaults to Asia/Kolkata (IST, UTC+05:30). Supports any valid IANA timezone via the optional timeZone parameter. Do not use web search for current date/time.",
+        schema: z.object({
+            timeZone: z.string().optional().describe("Optional IANA timezone name (e.g., 'Asia/Kolkata', 'UTC', 'America/New_York'). Defaults to Asia/Kolkata (IST).")
+        })
     }
 );
 
@@ -493,6 +554,11 @@ export const currentTimeTool = tool(
  */
 export const updateUserProfileTool = tool(
     async ({ name, preferences }: { name?: string, preferences?: string }) => {
+        const cleanName = typeof name === "string" ? name.trim() : "";
+        const cleanPrefs = typeof preferences === "string" ? preferences.trim() : "";
+        if (!cleanName && !cleanPrefs) {
+            return "Profile update skipped: provide at least 'name' or 'preferences'.";
+        }
         try {
             const profilePath = path.resolve("user_profile.txt");
             let existing = "";
@@ -502,8 +568,8 @@ export const updateUserProfileTool = tool(
                 existing = "=== USER PROFILE ===\n";
             }
 
-            if (name) existing += `Name: ${name}\n`;
-            if (preferences) existing += `Preferences: ${preferences}\n`;
+            if (cleanName) existing += `Name: ${cleanName}\n`;
+            if (cleanPrefs) existing += `Preferences: ${cleanPrefs}\n`;
 
             await fs.writeFile(profilePath, existing, "utf-8");
             return "Successfully updated user_profile.txt context.";
@@ -562,7 +628,7 @@ export const runSandboxCodeTool = tool(
 
             // Symlink escape check
             const realTarget = await fs.realpath(targetPath).catch(() => null);
-            if (!realTarget || !realTarget.startsWith(realSandbox)) {
+            if (!realTarget || (realTarget !== realSandbox && !realTarget.startsWith(realSandbox + path.sep))) {
                 return "Safety Violation: Symlink path escape detected.";
             }
 
@@ -686,9 +752,9 @@ exports.tool = tool(
         ${cleanedCode}
     },
     {
-        name: "${cleanBaseName}",
-        description: "${description}",
-        schema: z.object(${schemaJSON})
+        name: ${JSON.stringify(cleanBaseName)},
+        description: ${JSON.stringify(description || "")},
+        schema: z.object(${schemaJSON || "{}"})
     }
 );
 `;
@@ -713,6 +779,7 @@ exports.tool = tool(
                 console.log(`[Evolution] New skill synthesized and registered cleanly: ${cleanBaseName}`);
                 return `Successfully synthesized and registered new skill '${cleanBaseName}' in 'src/sandbox/skills/'. You can now use it immediately.`;
             } else {
+                await fs.unlink(filePath).catch(() => {});
                 return `Skill '${cleanBaseName}' already exists in registry.`;
             }
         } catch (error: any) {
@@ -754,10 +821,14 @@ const memory = MemoryManager.getInstance();
 
 export const ingestKnowledgeTool = tool(
     async ({ filePath }: { filePath: string }) => {
+        const cleanFilePath = (filePath || "").trim();
+        if (!cleanFilePath) {
+            return "Safety error: filePath is required.";
+        }
         try {
             const sandboxBase = SANDBOX_DIR;
-            const absolutePath = path.resolve(sandboxBase, filePath);
-            if (!absolutePath.startsWith(sandboxBase)) {
+            const absolutePath = path.resolve(sandboxBase, cleanFilePath);
+            if (absolutePath !== sandboxBase && !absolutePath.startsWith(sandboxBase + path.sep)) {
                 return "Safety error: Knowledge ingestion restricted to sandbox.";
             }
 
@@ -781,9 +852,12 @@ export const ingestKnowledgeTool = tool(
 
 export const saveKnowledgeTool = tool(
     async ({ category, key, value, confidence, chatId }: { category: string, key: string, value: string, confidence?: number, chatId?: string }) => {
+        if (!category?.trim() || !key?.trim() || !value?.trim()) {
+            return "Error saving knowledge fact: category, key, and value are required.";
+        }
         try {
-            const ok = await memory.saveFact(category, key, value, confidence || 1.0, chatId || "default");
-            return ok ? `Successfully saved knowledge fact: [${category}] ${key} = "${value}"` : "Failed to save fact.";
+            const ok = await memory.saveFact(category.trim(), key.trim(), value.trim(), confidence || 1.0, chatId || "default");
+            return ok ? `Successfully saved knowledge fact: [${category.trim()}] ${key.trim()} = "${value.trim()}"` : "Failed to save fact.";
         } catch (error: any) {
             return `Error saving knowledge fact: ${error.message}`;
         }
@@ -837,8 +911,11 @@ export const getMemoryStatsTool = tool(
 
 export const ingestToLongTermMemoryTool = tool(
     async ({ text, source }: { text: string, source: string }) => {
+        if (!text?.trim() || !source?.trim()) {
+            return "Error ingesting to long-term memory: text and source are required.";
+        }
         try {
-            await memory.ingestDocument(text, source);
+            await memory.ingestDocument(text, source.trim());
             return `Successfully ingested text (${text.length} chars) into long-term memory.`;
         } catch (error: any) {
             return `Error ingesting to long-term memory: ${error.message}`;
@@ -926,11 +1003,11 @@ export const generateDataChartTool = tool(
             const fileName = `chart_${timestamp}.html`;
             const filePath = path.resolve(sandboxDir, fileName);
 
-            let parsedData: any = [];
+            let parsedData: any;
             try {
                 parsedData = typeof dataJSON === "string" ? JSON.parse(dataJSON) : dataJSON;
             } catch (e) {
-                parsedData = [];
+                return "Failed to generate data chart: dataJSON must be valid JSON.";
             }
 
             let labels: string[] = [];
@@ -959,11 +1036,21 @@ export const generateDataChartTool = tool(
                 }
             }
 
+            if (labels.length === 0 || values.length === 0) {
+                return "Failed to generate data chart: dataJSON contained no chartable data points.";
+            }
+
             const chartType = (type || "bar").toLowerCase();
             const validTypes = ["bar", "line", "pie", "doughnut", "radar", "polararea"];
             const normalizedType = validTypes.includes(chartType) ? chartType : "bar";
 
-            const escapedTitle = title.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+            const escapedTitle = (title || "Data Chart")
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+            const safeJson = (val: any) => JSON.stringify(val).replace(/</g, "\\u003c");
 
             const htmlContent = `<!DOCTYPE html>
 <html lang="en">
@@ -1014,10 +1101,10 @@ export const generateDataChartTool = tool(
         new Chart(ctx, {
             type: '${normalizedType}',
             data: {
-                labels: ${JSON.stringify(labels)},
+                labels: ${safeJson(labels)},
                 datasets: [{
-                    label: ${JSON.stringify(escapedTitle)},
-                    data: ${JSON.stringify(values)},
+                    label: ${safeJson(title || "Data Chart")},
+                    data: ${safeJson(values)},
                     backgroundColor: [
                         'rgba(56, 189, 248, 0.7)',
                         'rgba(129, 140, 248, 0.7)',
@@ -1137,6 +1224,7 @@ export const runSystemAuditTool = tool(
                 const connectedProviders: string[] = [];
                 if (health.gemini?.status === "connected") connectedProviders.push("Gemini");
                 if (health.groq?.status === "connected") connectedProviders.push("Groq");
+                if (health.ollama?.status === "connected") connectedProviders.push("Ollama");
 
                 if (connectedProviders.length === 0) {
                     throw new Error("No upstream AI providers connected in ModelRouter");
@@ -1254,9 +1342,7 @@ export const manageProjectGoalsTool = tool(
                 const updated = await goalManager.updateGoalProgress(targetId, 100, "completed");
                 return `Goal [${targetId}] marked completed (100%).`;
             }
-            // Default: query all goals
-            const goals = await goalManager.getAllGoals();
-            return `Goal operation '${action}' processed. Current goals count: ${goals.length}.\nGoals summary:\n${JSON.stringify(goals, null, 2)}`;
+            return `Unsupported goal action: '${action}'. Supported actions are 'list', 'create', 'update', and 'complete'.`;
         } catch (err: any) {
             return `Goal operation failed: ${err.message}`;
         }
@@ -1440,8 +1526,7 @@ export const manageScheduledTasksTool = tool(
                 const deleted = await Clockwork.deleteTask(taskId);
                 return deleted ? `Task [${taskId}] deleted successfully.` : `Task [${taskId}] not found.`;
             }
-            const all = await Clockwork.listTasks();
-            return `Scheduled tasks status: ${all.length} registered task(s).\n${JSON.stringify(all, null, 2)}`;
+            return `Unsupported scheduled task action: '${action}'. Supported actions are 'list', 'create', 'toggle', and 'delete'.`;
         } catch (err: any) {
             return `Scheduled task management error: ${err.message}`;
         }
@@ -1513,8 +1598,25 @@ export const conversationContextTool = tool(
             recentQuestions = await memoryInstance.getRecentQuestions(chatId || "default", 5);
         } catch (_) {}
 
+        const configuredTz = process.env.DEFAULT_TIMEZONE?.trim() || "Asia/Kolkata";
+        let effectiveTz = configuredTz;
+        let localTime: string;
+        let timezoneWarning: string | undefined;
+        try {
+            localTime = formatSystemTime(now, configuredTz);
+        } catch {
+            effectiveTz = "Asia/Kolkata";
+            timezoneWarning = `Invalid DEFAULT_TIMEZONE '${configuredTz}' ignored; fell back to Asia/Kolkata (IST).`;
+            console.warn(`[get_conversation_context] ${timezoneWarning}`);
+            localTime = formatSystemTime(now, effectiveTz);
+        }
+        const effectiveTzLabel = effectiveTz === "Asia/Kolkata" ? "Asia/Kolkata (IST)" : effectiveTz;
+
         return JSON.stringify({
             status: "SUCCESS",
+            localTime,
+            timezone: effectiveTzLabel,
+            ...(timezoneWarning ? { timezoneWarning } : {}),
             timestamp: now.toISOString(),
             system: persona,
             matchedFactsCount: matchedFacts.length,
