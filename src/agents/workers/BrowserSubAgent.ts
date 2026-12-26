@@ -33,25 +33,13 @@ export class BrowserSubAgent implements WorkerAgent {
             // Strict requirement: Never invent or substitute a default URL if the user did not specify one
             if (!targetUrl) {
                 const executionTimeMs = Date.now() - startTime;
+                console.warn(`[StructuredLog] [TaskId:${task.taskId}] [Agent:BrowserSubAgent] [Tool:scrape_website] [Status:FAILED] [DurationMs:0] [Result:Missing URL]`);
                 return {
                     taskId: task.taskId,
                     targetAgent: this.agentType,
                     status: "FAILED",
                     resultData: "⚠️ [BrowserSubAgent Failed]: No URL provided. Please supply a valid HTTP/HTTPS URL to browse or inspect.",
                     error: "No URL provided in task description or context.",
-                    executionTimeMs
-                };
-            }
-
-            if (!targetUrl) {
-                const executionTimeMs = Date.now() - startTime;
-                console.warn(`[StructuredLog] [TaskId:${task.taskId}] [Agent:BrowserSubAgent] [Tool:scrape_website] [Status:FAILED] [DurationMs:0] [Result:Missing URL]`);
-                return {
-                    taskId: task.taskId,
-                    targetAgent: this.agentType,
-                    status: "FAILED",
-                    resultData: "",
-                    error: "No valid public URL found in task description, prerequisite findings, or context payload.",
                     executionTimeMs
                 };
             }
@@ -78,14 +66,54 @@ export class BrowserSubAgent implements WorkerAgent {
             const toolStart = Date.now();
 
             if (scrapeTool) {
+                let scrapeTimer: NodeJS.Timeout | undefined;
+                const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
+                let onScrapeAbort: (() => void) | undefined;
                 try {
-                    scrapeOutput = String(await scrapeTool.invoke({ url: targetUrl }));
-                    toolSuccess = !scrapeOutput.startsWith("Safety Error") && 
-                                  !scrapeOutput.startsWith("Failed to scrape") && 
-                                  scrapeOutput.length > 50;
+                    if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
+                    const scrapePromise = Promise.resolve(scrapeTool.invoke({ url: targetUrl }));
+                    scrapePromise.catch(() => {});
+                    const races: Promise<any>[] = [
+                        scrapePromise,
+                        new Promise<never>((_, reject) => {
+                            scrapeTimer = setTimeout(() => reject(new Error("scrape_website timed out after 20000ms")), 20000);
+                        })
+                    ];
+                    if (parentSig) {
+                        races.push(new Promise<never>((_, reject) => {
+                            onScrapeAbort = () => reject(new Error("FLOW_ABORTED"));
+                            parentSig.addEventListener("abort", onScrapeAbort, { once: true });
+                        }));
+                    }
+                    scrapeOutput = String(await Promise.race(races));
+                    if (parentSig?.aborted) throw new Error("FLOW_ABORTED");
+                    const headerMatch = scrapeOutput.match(/^Scraped content from [^\n]+\((\d+)\s+characters\):\s*\r?\n\r?\n([\s\S]*)$/i);
+                    const extractedBody = (headerMatch ? headerMatch[2] : scrapeOutput)
+                        .replace(/\r?\n\r?\n\[Content truncated for context safety\]\s*$/i, "")
+                        .trim();
+                    const reportedChars = headerMatch ? Number(headerMatch[1]) : extractedBody.length;
+                    const isJsOnlyShell =
+                        extractedBody.length < 300 &&
+                        /\b(?:enable javascript|you need to enable javascript|requires javascript|javascript is disabled|turn on javascript|noscript)\b/i.test(extractedBody);
+                    const isToolError = /^(?:Safety Error|Failed to scrape|Scrape tool error)/i.test(scrapeOutput.trim());
+                    const hasUsableContent = !isToolError && reportedChars >= 50 && extractedBody.length >= 50 && !isJsOnlyShell;
+
+                    toolSuccess = hasUsableContent;
+                    if (!isToolError && !hasUsableContent) {
+                        scrapeOutput = isJsOnlyShell
+                            ? `Page appears to be a JavaScript-only shell with insufficient readable HTML content (${extractedBody.length} chars).`
+                            : `Page returned insufficient or empty readable content (${extractedBody.length} chars extracted).`;
+                    }
                 } catch (e: any) {
-                    scrapeOutput = `Scrape tool error: ${e.message}`;
+                    const errMsg = String(e?.message || e);
+                    if (parentSig?.aborted || errMsg.includes("FLOW_ABORTED") || errMsg.includes("Request aborted")) {
+                        throw new Error("FLOW_ABORTED");
+                    }
+                    scrapeOutput = `Scrape tool error: ${errMsg}`;
                     toolSuccess = false;
+                } finally {
+                    if (scrapeTimer) clearTimeout(scrapeTimer);
+                    if (parentSig && onScrapeAbort) parentSig.removeEventListener("abort", onScrapeAbort);
                 }
             } else {
                 scrapeOutput = "scrape_website tool is not registered in SkillRegistry.";
@@ -97,7 +125,11 @@ export class BrowserSubAgent implements WorkerAgent {
 
             // 4. Synthesize Documentation Highlights with LLM
             let synthesis = "";
+            let synthesisSucceeded = false;
             const router = ModelRouter.getInstance();
+            if (task.contextPayload?.signal?.aborted) {
+                throw new Error("FLOW_ABORTED");
+            }
             if (!router.isInFallbackMode() && toolSuccess) {
                 try {
                     const prompt = `You are BrowserSubAgent. Analyze and extract the key documentation principles from "${targetUrl}" for the query: "${task.taskDescription}".
@@ -106,23 +138,61 @@ ${scrapeOutput.slice(0, 2500)}
 
 Summarize the core concepts, syntax patterns, or architectural best practices in 3-4 structured bullet points.`;
 
-                    const timeoutPromise = new Promise((_, reject) =>
-                        setTimeout(() => reject(new Error('BROWSER_TIMEOUT')), 25000)
-                    );
+                    const synthController = new AbortController();
+                    const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
+                    const onParentAbort = () => synthController.abort();
+                    if (parentSig) {
+                        if (parentSig.aborted) throw new Error("FLOW_ABORTED");
+                        parentSig.addEventListener("abort", onParentAbort, { once: true });
+                    }
+                    let synthTimer: NodeJS.Timeout | undefined;
+                    const timeoutPromise = new Promise((_, reject) => {
+                        synthTimer = setTimeout(() => {
+                            synthController.abort();
+                            reject(new Error('BROWSER_TIMEOUT'));
+                        }, 25000);
+                    });
 
-                    const response: any = await Promise.race([
-                        router.invoke([
+                    let response: any;
+                    try {
+                        const invokePromise = router.invoke([
                             new SystemMessage("You are a specialized browser intelligence subagent."),
                             new HumanMessage(prompt)
-                        ], "browser_subagent"),
-                        timeoutPromise
-                    ]);
-                    synthesis = (response.content as string) || scrapeOutput;
+                        ], "browser_subagent", { signal: synthController.signal, reqId: task.taskId });
+                        invokePromise.catch(() => {});
+                        response = await Promise.race([
+                            invokePromise,
+                            timeoutPromise
+                        ]);
+                    } finally {
+                        if (synthTimer) clearTimeout(synthTimer);
+                        if (parentSig) parentSig.removeEventListener("abort", onParentAbort);
+                    }
+                    const content = typeof response?.content === "string" ? response.content.trim() : "";
+                    if (content) {
+                        synthesis = content;
+                        synthesisSucceeded = true;
+                    } else {
+                        console.warn(`[StructuredLog] [TaskId:${task.taskId}] [Agent:BrowserSubAgent] [Event:SynthesisFallback] [Reason:EmptyContent]`);
+                        synthesis = `⚠️ Note: LLM synthesis returned empty content; showing raw retrieved webpage content below (unverified synthesis).\n\n${scrapeOutput}`;
+                    }
                 } catch (e: any) {
-                    synthesis = scrapeOutput;
+                    const errMsg = String(e?.message || e);
+                    if (
+                        task.contextPayload?.signal?.aborted ||
+                        errMsg.includes("FLOW_ABORTED") ||
+                        errMsg.includes("Request aborted")
+                    ) {
+                        throw new Error("FLOW_ABORTED");
+                    }
+                    console.warn(`[StructuredLog] [TaskId:${task.taskId}] [Agent:BrowserSubAgent] [Event:SynthesisFallback] [Error:${errMsg}]`);
+                    synthesis = `⚠️ Note: LLM synthesis failed (${errMsg}); showing raw retrieved webpage content below (unverified synthesis).\n\n${scrapeOutput}`;
                 }
+            } else if (toolSuccess) {
+                console.warn(`[StructuredLog] [TaskId:${task.taskId}] [Agent:BrowserSubAgent] [Event:SynthesisFallback] [Reason:RouterInFallbackMode]`);
+                synthesis = `⚠️ Note: AI synthesis unavailable (all providers in cooldown); showing raw retrieved webpage content below (unverified synthesis).\n\n${scrapeOutput}`;
             } else {
-                synthesis = scrapeOutput || `Browsed ${targetUrl} successfully.`;
+                synthesis = scrapeOutput || `Browsed ${targetUrl} failed.`;
             }
 
             const executionTimeMs = Date.now() - startTime;
@@ -134,14 +204,22 @@ Summarize the core concepts, syntax patterns, or architectural best practices in
 ${synthesis.trim()}`
 : `⚠️ [BrowserSubAgent Partial - Failed retrieving ${targetUrl}]: ${scrapeOutput}`;
 
+            // Page retrieval and LLM synthesis do not independently verify factual claims.
+            const claimsVerified = false;
+            const verificationReason = !toolSuccess
+                ? "Page retrieval/validation failed (SSRF, fetch, empty, or JS-only page); synthesis skipped; factual claims not verified"
+                : synthesisSucceeded
+                    ? "Page retrieval succeeded; LLM synthesis succeeded; factual claims not independently verified"
+                    : "Page retrieval succeeded; LLM synthesis failed or unavailable (raw fallback shown); factual claims not verified";
+
             return {
                 taskId: task.taskId,
                 targetAgent: this.agentType,
                 status: toolSuccess ? "SUCCESS" : "FAILED",
-                toolName: "browse_webpage",
+                toolName: "scrape_website",
                 toolOutput: scrapeOutput,
-                verified: toolSuccess,
-                verificationReason: toolSuccess ? "Webpage browsed and content extracted successfully" : "Webpage browsing or SSRF validation failed",
+                verified: claimsVerified,
+                verificationReason,
                 resultData,
                 error: toolSuccess ? undefined : scrapeOutput,
                 executionTimeMs
