@@ -120,17 +120,32 @@ ${langInfo.lang === 'python' ? '- Standalone Python 3 code. Include test cases w
 ${langInfo.lang === 'typescript' ? '- Strong typing, interfaces, and clean async patterns.' : ''}
 - Return ONLY executable code inside markdown blocks (\`\`\`${langInfo.lang} ... \`\`\`).`;
 
-                    const timeoutPromise = new Promise((_, reject) =>
-                        setTimeout(() => reject(new Error('CODING_TIMEOUT')), 30000)
-                    );
+                    const synthController = new AbortController();
+                    const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
+                    if (parentSig) {
+                        if (parentSig.aborted) throw new Error("FLOW_ABORTED");
+                        parentSig.addEventListener("abort", () => synthController.abort(), { once: true });
+                    }
+                    let synthTimer: NodeJS.Timeout | undefined;
+                    const timeoutPromise = new Promise((_, reject) => {
+                        synthTimer = setTimeout(() => {
+                            synthController.abort();
+                            reject(new Error('CODING_TIMEOUT'));
+                        }, 30000);
+                    });
 
-                    const response: any = await Promise.race([
-                        router.invoke([
-                            new SystemMessage(`You are an expert software developer sub-agent specializing in ${langInfo.name}.`),
-                            new HumanMessage(prompt)
-                        ], "coding_subagent"),
-                        timeoutPromise
-                    ]);
+                    let response: any;
+                    try {
+                        response = await Promise.race([
+                            router.invoke([
+                                new SystemMessage(`You are an expert software developer sub-agent specializing in ${langInfo.name}.`),
+                                new HumanMessage(prompt)
+                            ], "coding_subagent", { signal: synthController.signal, reqId: task.taskId }),
+                            timeoutPromise
+                        ]);
+                    } finally {
+                        if (synthTimer) clearTimeout(synthTimer);
+                    }
 
                     generatedCode = (response.content as string) || "";
                 } catch (e: any) {
@@ -172,10 +187,32 @@ Please repair the code strictly for ${langInfo.name}.
 - Return ONLY repaired executable code inside markdown blocks (\`\`\`${langInfo.lang} ... \`\`\`).`;
 
                 try {
-                    const repairResponse: any = await router.invoke([
-                        new SystemMessage(`You are an expert ${langInfo.name} debugging engineer.`),
-                        new HumanMessage(repairPrompt)
-                    ], "coding_repair");
+                    const repairController = new AbortController();
+                    const parentSig: AbortSignal | undefined = task.contextPayload?.signal;
+                    const onParentAbort = () => repairController.abort();
+                    if (parentSig) {
+                        if (parentSig.aborted) throw new Error("FLOW_ABORTED");
+                        parentSig.addEventListener("abort", onParentAbort, { once: true });
+                    }
+                    let repairTimer: NodeJS.Timeout | undefined;
+                    let repairResponse: any;
+                    try {
+                        repairResponse = await Promise.race([
+                            router.invoke([
+                                new SystemMessage(`You are an expert ${langInfo.name} debugging engineer.`),
+                                new HumanMessage(repairPrompt)
+                            ], "coding_repair", { signal: repairController.signal, reqId: task.taskId }),
+                            new Promise<never>((_, reject) => {
+                                repairTimer = setTimeout(() => {
+                                    repairController.abort();
+                                    reject(new Error("CODING_REPAIR_TIMEOUT"));
+                                }, 25000);
+                            })
+                        ]);
+                    } finally {
+                        if (repairTimer) clearTimeout(repairTimer);
+                        if (parentSig) parentSig.removeEventListener("abort", onParentAbort);
+                    }
 
                     const repairedText = (repairResponse.content as string) || "";
                     if (repairedText.trim()) {
@@ -376,7 +413,7 @@ Please repair the code strictly for ${langInfo.name}.
 
     private generateFallbackCode(description: string, langInfo: LanguageInfo): string {
         if (langInfo.lang === "python") {
-            return `\`\`python
+            return `\`\`\`python
 """
 Auto-generated Python Solution
 Generated for: ${description.replace(/"/g, "'")}
@@ -402,10 +439,10 @@ if __name__ == "__main__":
     print("Testing is_prime():")
     for num in test_cases:
         print(f"  {num} -> {is_prime(num)}")
-\`\``;
+\`\`\``;
         }
 
-        return `\`\`typescript
+        return `\`\`\`typescript
 /**
  * Auto-generated TypeScript Solution
  * Generated for: ${description.replace(/"/g, "'")}
@@ -417,6 +454,6 @@ export function executeTask(): { success: boolean; result: string } {
         result: "Task processed with type safety."
     };
 }
-\`\``;
+\`\`\``;
     }
 }

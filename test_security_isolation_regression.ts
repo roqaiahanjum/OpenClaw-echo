@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import * as fs from 'fs/promises';
+import type { EmbeddingsInterface } from '@langchain/core/embeddings';
 import { MemoryManager } from './src/memory/manager';
 import { KnowledgeGraphManager } from './src/memory/KnowledgeGraphManager';
 import { SkillRegistry } from './src/skills/registry';
@@ -10,12 +11,49 @@ import { writeSandboxFileTool, runSandboxCodeTool } from './src/skills/tools';
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 process.env.ENABLE_SANDBOX_EXECUTION = "true";
 
+/**
+ * Deterministic offline test embedder (3072-dim L2-normalized token hash vectors).
+ * Used ONLY by this regression suite when GOOGLE_API_KEY is absent (e.g., CI runners)
+ * so real MemoryVectorStore tenant isolation and invalidation logic still executes.
+ */
+function createDeterministicTestEmbeddings(dim: number = 3072): EmbeddingsInterface {
+    const embed = (text: string): number[] => {
+        const vec = new Array<number>(dim).fill(0);
+        const tokens = String(text || "")
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, " ")
+            .split(/\s+/)
+            .filter(t => t.length > 1);
+        for (const tok of tokens) {
+            let hash = 2166136261;
+            for (let i = 0; i < tok.length; i++) {
+                hash ^= tok.charCodeAt(i);
+                hash = Math.imul(hash, 16777619);
+            }
+            const idx = Math.abs(hash) % dim;
+            vec[idx] += 1;
+        }
+        const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0));
+        return norm > 0 ? vec.map(v => v / norm) : vec;
+    };
+
+    return {
+        embedDocuments: async (docs: string[]) => docs.map(embed),
+        embedQuery: async (text: string) => embed(text)
+    };
+}
+
 async function runSecurityIsolationTests() {
     console.log("================================================================================");
     console.log("   🔒 OPENCLAW ECHO: TENANT ISOLATION & CODING CONTRACT REGRESSION SUITE        ");
     console.log("================================================================================");
 
     const memory = MemoryManager.getInstance();
+    const hasGoogleKey = Boolean((process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim());
+    if (!hasGoogleKey) {
+        console.log("[TestSetup] GOOGLE_API_KEY not configured — injecting deterministic offline test embeddings.");
+        memory.setCustomEmbeddings(createDeterministicTestEmbeddings());
+    }
     await memory.initialize();
 
     let passedCount = 0;
