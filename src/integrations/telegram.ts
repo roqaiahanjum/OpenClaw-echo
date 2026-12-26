@@ -26,6 +26,7 @@ import { AuthManager } from "../core/auth";
 import { classifyUserIntent, classifyUserIntentAsync } from "../core/intentClassifier";
 import { WebhookTracker } from "./webhookTracker";
 import { telemetry } from "./telemetry";
+import { PROJECT_BRIEF } from "../core/projectBrief";
 
 console.log(`[PID:${process.pid}] Bot initialization`);
 let updateCounter = 0;
@@ -60,7 +61,7 @@ export function sanitizeTelegramError(err: any): string {
     return msg;
 }
 
-const bot = new Telegraf(process.env.TELEGRAM_TOKEN || "");
+const bot = new Telegraf(process.env.TELEGRAM_TOKEN || process.env.TELEGRAM_BOT_TOKEN || "");
 
 bot.catch((err: any, ctx: Context) => {
     console.error(`[Telegram] Bot error caught by handler for update ${ctx?.update?.update_id}:`, sanitizeTelegramError(err));
@@ -83,6 +84,14 @@ const CHAT_SCOPED_TOOLS = new Set(["search_memory", "delegate_task"]);
 let activePersonality: PersonalityMode = "standard";
 let isBotRunning = false;
 let isStopping = false;
+let pollingRetryTimer: NodeJS.Timeout | null = null;
+
+function redactChatIdForLogs(chatId?: string | number): string {
+    if (chatId == null) return "unknown";
+    const s = String(chatId);
+    if (s.length <= 4) return "****";
+    return `***${s.slice(-4)}`;
+}
 
 /**
  * Splits text into chunks of at most `maxLen` characters (Telegram hard limit is 4096),
@@ -192,12 +201,13 @@ const invokeWithTimeout = async (messages: any[], mode?: string, options?: any, 
         }, timeoutMs);
     });
 
+    const onParentAbort = () => controller.abort();
     if (parentSignal) {
         if (parentSignal.aborted) {
             clearTimeout(timer!);
             throw new Error('FLOW_ABORTED');
         }
-        parentSignal.addEventListener('abort', () => controller.abort(), { once: true });
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
 
     const mergedOptions = { ...options, signal: controller.signal, reqId };
@@ -206,7 +216,7 @@ const invokeWithTimeout = async (messages: any[], mode?: string, options?: any, 
     try {
         if (reqId) console.log(`[PID:${process.pid}] [LLM] invokeWithTimeout start mode=${mode || "agent"} reqId=${reqId}`);
         const result = await Promise.race([
-            ModelRouter.getInstance().invokeWithRetry(messages, mode, mergedOptions),
+            ModelRouter.getInstance().invokeWithRetry(messages, mode, mergedOptions, 1),
             timeoutPromise,
         ]);
         const latency = Date.now() - tStart;
@@ -222,6 +232,9 @@ const invokeWithTimeout = async (messages: any[], mode?: string, options?: any, 
         throw err;
     } finally {
         clearTimeout(timer!);
+        if (parentSignal) {
+            parentSignal.removeEventListener('abort', onParentAbort);
+        }
     }
 };
 
@@ -281,20 +294,37 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
         const recentHistoryRows = await memory.getRecentTurns(chatScope, 5).catch(() => []);
         const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
         const localIntent = classifyUserIntent(input, recentDialogueTurns);
-        const skipMemory = localIntent.intent === "CONVERSATION" && localIntent.confidence >= 0.95;
+        const skipMemory =
+            (localIntent.intent === "CONVERSATION" && localIntent.confidence >= 0.95) ||
+            (localIntent.intent === "GENERAL_TOOL" && (localIntent.meta?.localTool === "get_current_time" || localIntent.meta?.localTool === "visualize_architecture"));
 
         if (skipMemory) {
             context = "";
             DashboardLogger.log(`[Gate] Skipping memory retrieval: ${localIntent.reason}`);
         } else {
             const tMemStart = Date.now();
+            let memTimer: NodeJS.Timeout | undefined;
             try {
-                context = await memory.getContext(input, chatScope, parentSignal);
+                const memTimeout = new Promise<string>((_, reject) => {
+                    memTimer = setTimeout(() => reject(new Error("MEMORY_CONTEXT_TIMEOUT_10S")), 10000);
+                });
+                context = await Promise.race([
+                    memory.getContext(input, chatScope, parentSignal),
+                    memTimeout
+                ]);
             } catch (e: any) {
+                console.warn(`[StructuredLog] [RequestId:${requestId || "N/A"}] [Event:MemoryContext] [Status:Fallback] [Reason:${e.message}]`);
                 context = "No previous context available.";
+            } finally {
+                if (memTimer) clearTimeout(memTimer);
             }
             const tMemEnd = Date.now();
             DashboardLogger.log(`[Memory] Retrieval: ${tMemEnd - tMemStart}ms`);
+        }
+
+        if (/\b(our|my|this) (project|app|system|bot)\b|openclaw|echo/i.test(input)) {
+            const briefHeader = `[PROJECT_BRIEF]\n${PROJECT_BRIEF}\nInstruction: Answer project questions only from this brief. Do not use any other stored fact about a project.`;
+            context = context ? `${briefHeader}\n\n${context}` : briefHeader;
         }
 
         if (parentSignal?.aborted) {
@@ -307,8 +337,34 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             : "";
         const intentDecision = await classifyUserIntentAsync(input, recentDialogueTurns);
         DashboardLogger.log(`[IntentRouter] Intent: ${intentDecision.intent} -> Primary Agent: ${intentDecision.primaryAgent} (Confidence: ${Math.round(intentDecision.confidence * 100)}%)`);
-        if (requestId) {
-            console.log(`[StructuredLog] [RequestId:${requestId}] [Event:IntentClassified] [Intent:${intentDecision.intent}] [PrimaryAgent:${intentDecision.primaryAgent}] [Confidence:${intentDecision.confidence}]`);
+        console.log(`[StructuredLog] [RequestId:${requestId || "N/A"}] [Chat:${redactChatIdForLogs(chatId)}] [Event:IntentClassified] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Confidence:${intentDecision.confidence}]`);
+
+        // 0. DETERMINISTIC LOCAL TOOL SHORT-CIRCUIT (No web search, no AI model)
+        if (!isPhoto && intentDecision.intent === "GENERAL_TOOL" && (intentDecision.meta?.localTool === "get_current_time" || intentDecision.meta?.localTool === "visualize_architecture")) {
+            const localToolName = intentDecision.meta.localTool;
+            const localTool = SkillRegistry.getToolByName(localToolName);
+            if (localTool) {
+                if (requestId) {
+                    console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolInvocation] [Tool:${localToolName}]`);
+                }
+                const toolStart = Date.now();
+                const toolArgs = localToolName === "get_current_time" && intentDecision.meta?.timeZone
+                    ? { timeZone: intentDecision.meta.timeZone }
+                    : {};
+                const toolOutput = String(await localTool.invoke(toolArgs));
+                if (requestId) {
+                    console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolResult] [Tool:${localToolName}] [DurationMs:${Date.now() - toolStart}] [Status:OK]`);
+                }
+                if (parentSignal?.aborted) throw new Error("FLOW_ABORTED");
+                await safeReply(toolOutput);
+                await memory.addInteraction(input, toolOutput, chatId?.toString() || "default")
+                    .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
+                if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
+                return;
+            }
         }
 
         // 1. MULTI-AGENT / PLANNER PIPELINE
@@ -320,7 +376,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
                 parentId: `root_${Date.now()}`,
                 targetAgent: "planner",
                 taskDescription: input,
-                contextPayload: { originalPrompt: input, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted },
+                contextPayload: { originalPrompt: input, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted, signal: parentSignal, workflow: intentDecision.meta?.workflow },
                 maxDepth: 3,
                 dependsOn: []
             };
@@ -333,7 +389,10 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             await safeReply(finalResponse);
             await memory.addInteraction(input, finalResponse, chatId?.toString() || "default")
                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
-            Telemetry.broadcast("status_update", { event: "flow_complete" });
+            if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
             return;
         }
 
@@ -349,7 +408,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
                 parentId: `root_${Date.now()}`,
                 targetAgent: "coding",
                 taskDescription: input,
-                contextPayload: { originalPrompt: input, fileName, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted },
+                contextPayload: { originalPrompt: input, fileName, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted, signal: parentSignal },
                 maxDepth: 1,
                 dependsOn: []
             };
@@ -364,7 +423,10 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             await safeReply(finalResponse);
             await memory.addInteraction(input, finalResponse, chatId?.toString() || "default")
                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
-            Telemetry.broadcast("status_update", { event: "flow_complete" });
+            if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
             return;
         }
 
@@ -376,7 +438,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
                 parentId: `root_${Date.now()}`,
                 targetAgent: "research",
                 taskDescription: input,
-                contextPayload: { originalPrompt: input, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted },
+                contextPayload: { originalPrompt: input, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted, signal: parentSignal },
                 maxDepth: 1,
                 dependsOn: []
             };
@@ -391,7 +453,10 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             await safeReply(finalResponse);
             await memory.addInteraction(input, finalResponse, chatId?.toString() || "default")
                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
-            Telemetry.broadcast("status_update", { event: "flow_complete" });
+            if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
             return;
         }
 
@@ -403,7 +468,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
                 parentId: `root_${Date.now()}`,
                 targetAgent: "browser",
                 taskDescription: input,
-                contextPayload: { originalPrompt: input, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted },
+                contextPayload: { originalPrompt: input, chatId: userChatId, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted, signal: parentSignal },
                 maxDepth: 1,
                 dependsOn: []
             };
@@ -418,7 +483,10 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             await safeReply(finalResponse);
             await memory.addInteraction(input, finalResponse, chatId?.toString() || "default")
                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
-            Telemetry.broadcast("status_update", { event: "flow_complete" });
+            if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
             return;
         }
 
@@ -430,7 +498,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
                 parentId: `root_${Date.now()}`,
                 targetAgent: "memory",
                 taskDescription: input,
-                contextPayload: { originalPrompt: input, chatId: userChatId || "default", context, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted },
+                contextPayload: { originalPrompt: input, chatId: userChatId || "default", context, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted, signal: parentSignal },
                 maxDepth: 1,
                 dependsOn: []
             };
@@ -445,7 +513,10 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             await safeReply(finalResponse);
             await memory.addInteraction(input, finalResponse, chatId?.toString() || "default")
                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
-            Telemetry.broadcast("status_update", { event: "flow_complete" });
+            if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
             return;
         }
 
@@ -459,7 +530,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
                 parentId: `root_${Date.now()}`,
                 targetAgent: "conversation",
                 taskDescription: input,
-                contextPayload: { originalPrompt: input, chatId: chatId?.toString() || "default", context, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted },
+                contextPayload: { originalPrompt: input, chatId: chatId?.toString() || "default", context, dialogueHistory: recentDialogueTurns, dialogueHistoryFormatted, signal: parentSignal },
                 maxDepth: 1,
                 dependsOn: []
             };
@@ -474,13 +545,16 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
             await safeReply(finalResponse);
             await memory.addInteraction(input, finalResponse, chatId?.toString() || "default")
                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
-            Telemetry.broadcast("status_update", { event: "flow_complete" });
+            if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
+        Telemetry.broadcast("status_update", { event: "flow_complete" });
             return;
         }
 
         DashboardLogger.log(`[Flow] Step 3: Invoking ModelRouter for general subsystem tool / multimodal query...`);
 
-        const toolSelection = ToolSelector.selectTools(input);
+        const toolSelection = ToolSelector.selectTools(input, recentDialogueTurns);
         const tools = toolSelection.tools;
         const toolNames = tools.map((t: any) => t.name);
         DashboardLogger.log(`[ToolSelector] Category: ${toolSelection.category} | Tools: ${tools.length} (~${toolSelection.tokenEstimate} tokens) | ${toolSelection.reason}`);
@@ -526,7 +600,9 @@ Context: ${context}`;
         DashboardLogger.log(`[Flow] Step 4: Executing autonomous cycle...`);
         let finalResponse = "";
         let iterations = 0;
-        const MAX_ITERATIONS = 8;
+        const MAX_ITERATIONS = 5;
+        const TOOL_TIMEOUT_MS = 20000;
+        let lastToolSignature = "";
         let recoveryAttempts = 0;
         const MAX_RECOVERY_ATTEMPTS = 2;
         const executedToolCalls: Array<{ name: string; args: any; output: string }> = [];
@@ -569,29 +645,47 @@ Context: ${context}`;
                     if (parentSignal?.aborted) {
                         throw new Error("FLOW_ABORTED");
                     }
+                    if (!toolNames.includes(toolCall.name)) {
+                        executedToolCalls.push({ name: toolCall.name, args: toolCall.args, output: "not offered" });
+                        messages.push(new HumanMessage(`Tool ${toolCall.name} is not available for this request.`));
+                        continue;
+                    }
                     const tool = SkillRegistry.getToolByName(toolCall.name);
                     if (tool) {
                         DashboardLogger.log(`[Status] Executing ${toolCall.name}...`);
                         if (progressFn) await progressFn(`⚙️ _Executing tool ${toolCall.name}..._`).catch(() => {});
                         if (requestId) {
-                            console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolInvocation] [Tool:${toolCall.name}]`);
+                            console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolInvocation] [Tool:${toolCall.name}] [Iteration:${iterations + 1}/${MAX_ITERATIONS}]`);
                         }
                         const toolStart = Date.now();
                         let output: string;
+                        let toolTimer: NodeJS.Timeout | undefined;
                         try {
                             const safeArgs = { ...(toolCall.args || {}) };
                             if (CHAT_SCOPED_TOOLS.has(toolCall.name) || "chatId" in safeArgs) {
                                 safeArgs.chatId = chatId ? String(chatId) : undefined;
                             }
-                            output = String(await tool.invoke(safeArgs));
+                            const callSignature = `${toolCall.name}:${JSON.stringify(safeArgs)}`;
+                            if (callSignature === lastToolSignature) {
+                                console.warn(`[StructuredLog] [RequestId:${requestId || "N/A"}] [Event:DuplicateToolCallBlocked] [Tool:${toolCall.name}]`);
+                                output = `Duplicate tool call skipped: '${toolCall.name}' was already executed with the same arguments. Formulate the final answer from the previous result.`;
+                            } else {
+                                lastToolSignature = callSignature;
+                                const toolTimeoutPromise = new Promise<never>((_, reject) => {
+                                    toolTimer = setTimeout(() => reject(new Error(`TOOL_TIMEOUT_${TOOL_TIMEOUT_MS}MS`)), TOOL_TIMEOUT_MS);
+                                });
+                                output = String(await Promise.race([tool.invoke(safeArgs), toolTimeoutPromise]));
+                            }
                         } catch (toolErr: any) {
                             output = `Error executing tool '${toolCall.name}': ${toolErr.message || toolErr}`;
                             console.error(`[Tool Error] Failed to execute ${toolCall.name}:`, toolErr);
+                        } finally {
+                            if (toolTimer) clearTimeout(toolTimer);
                         }
                         const toolDuration = Date.now() - toolStart;
                         executedToolCalls.push({ name: toolCall.name, args: toolCall.args, output: String(output) });
                         if (requestId) {
-                            console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolResult] [Tool:${toolCall.name}] [DurationMs:${toolDuration}]`);
+                            console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolResult] [Tool:${toolCall.name}] [DurationMs:${toolDuration}] [Status:${output.startsWith("Error executing tool") ? "FAILED" : "OK"}]`);
                         }
 
                         // ◄── HYBRID VERIFIER (LOCAL + GEMINI FALLBACK) ──►
@@ -642,27 +736,50 @@ Context: ${context}`;
                                     const recoveryTool = SkillRegistry.getToolByName(targetToolName);
 
                                     if (recoveryTool) {
-                                        DashboardLogger.log(`[Recovery] Re-executing via ${targetToolName}...`);
-                                        const recoveryOutput = await recoveryTool.invoke(targetArgs);
-
-                                        const localRecCheck = localVerifyToolResult(targetToolName, targetArgs, String(recoveryOutput));
-                                        let reVerification: { success: boolean; reason: string };
-
-                                        if (localRecCheck.status === "pass") {
-                                            DashboardLogger.log(`[LocalVerifier] PASS — ${localRecCheck.reason}`);
-                                            reVerification = { success: true, reason: localRecCheck.reason };
-                                        } else if (localRecCheck.status === "fail") {
-                                            DashboardLogger.log(`[LocalVerifier] FAIL — ${localRecCheck.reason}`);
-                                            reVerification = { success: false, reason: localRecCheck.reason };
+                                        if (parentSignal?.aborted) throw new Error("FLOW_ABORTED");
+                                        const recSig = `${targetToolName}:${JSON.stringify(targetArgs)}`;
+                                        if (recSig === lastToolSignature) {
+                                            console.warn(`[StructuredLog] [RequestId:${requestId || "N/A"}] [Event:DuplicateRecoveryBlocked] [Tool:${targetToolName}]`);
+                                            finalOutput += `\n\n[RECOVERY SKIPPED: Duplicate call for ${targetToolName} blocked.]`;
                                         } else {
-                                            reVerification = await verifyStepResult(input, targetToolName, String(recoveryOutput));
-                                        }
+                                            lastToolSignature = recSig;
+                                            DashboardLogger.log(`[Recovery] Re-executing via ${targetToolName}...`);
+                                            let recTimer: NodeJS.Timeout | undefined;
+                                            const recStart = Date.now();
+                                            try {
+                                                const recoveryOutput = await Promise.race([
+                                                    recoveryTool.invoke(targetArgs),
+                                                    new Promise<never>((_, reject) => {
+                                                        recTimer = setTimeout(() => reject(new Error(`TOOL_TIMEOUT_${TOOL_TIMEOUT_MS}MS`)), TOOL_TIMEOUT_MS);
+                                                    })
+                                                ]);
+                                                console.log(`[StructuredLog] [RequestId:${requestId || "N/A"}] [Chat:${redactChatIdForLogs(chatId)}] [Event:RecoveryToolResult] [Tool:${targetToolName}] [DurationMs:${Date.now() - recStart}] [Status:OK]`);
 
-                                        if (reVerification.success) {
-                                            finalOutput = String(recoveryOutput);
-                                            console.log(`[Recovery] ✅ Inline recovery succeeded!`);
-                                        } else {
-                                            finalOutput += `\n\n[RECOVERY ATTEMPTED: Tried ${targetToolName} via ${recovery.strategy}. Reason: ${reVerification.reason}]`;
+                                                const localRecCheck = localVerifyToolResult(targetToolName, targetArgs, String(recoveryOutput));
+                                                let reVerification: { success: boolean; reason: string };
+
+                                                if (localRecCheck.status === "pass") {
+                                                    DashboardLogger.log(`[LocalVerifier] PASS — ${localRecCheck.reason}`);
+                                                    reVerification = { success: true, reason: localRecCheck.reason };
+                                                } else if (localRecCheck.status === "fail") {
+                                                    DashboardLogger.log(`[LocalVerifier] FAIL — ${localRecCheck.reason}`);
+                                                    reVerification = { success: false, reason: localRecCheck.reason };
+                                                } else {
+                                                    reVerification = await verifyStepResult(input, targetToolName, String(recoveryOutput));
+                                                }
+
+                                                if (reVerification.success) {
+                                                    finalOutput = String(recoveryOutput);
+                                                    console.log(`[Recovery] ✅ Inline recovery succeeded!`);
+                                                } else {
+                                                    finalOutput += `\n\n[RECOVERY ATTEMPTED: Tried ${targetToolName} via ${recovery.strategy}. Reason: ${reVerification.reason}]`;
+                                                }
+                                            } catch (recErr: any) {
+                                                console.warn(`[StructuredLog] [RequestId:${requestId || "N/A"}] [Chat:${redactChatIdForLogs(chatId)}] [Event:RecoveryToolResult] [Tool:${targetToolName}] [DurationMs:${Date.now() - recStart}] [Status:FAILED] [Error:${recErr.message}]`);
+                                                finalOutput += `\n\n[RECOVERY FAILED: ${targetToolName} threw ${recErr.message}]`;
+                                            } finally {
+                                                if (recTimer) clearTimeout(recTimer);
+                                            }
                                         }
                                     }
                                 } else {
@@ -710,6 +827,9 @@ Context: ${context}`;
         await memory.addInteraction(input, finalResponse, chatId?.toString() || 'default')
             .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
 
+        if (requestId) {
+            console.log(`[StructuredLog] [RequestId:${requestId}] [Chat:${redactChatIdForLogs(chatId)}] [Intent:${intentDecision.intent}] [Agent:${intentDecision.primaryAgent}] [Event:FlowComplete] [DurationMs:${Date.now() - tStart}] [Status:SUCCESS]`);
+        }
         Telemetry.broadcast("status_update", { event: "flow_complete" });
 
     } catch (error: any) {
@@ -854,11 +974,12 @@ export async function processTelegramMessage(ctx: Context) {
         let isFirstReply = true;
 
         // Flow timeout — cancels background work at 90s
-        const flowTimeout = new Promise<string>((resolve) =>
-            setTimeout(() => resolve(
+        let flowTimeoutId: NodeJS.Timeout | undefined;
+        const flowTimeout = new Promise<string>((resolve) => {
+            flowTimeoutId = setTimeout(() => resolve(
                 "⏳ This task exceeded the 90-second execution window and was cancelled to preserve resources. For complex coding tasks, try breaking them into smaller steps."
-            ), 90000)
-        );
+            ), 90000);
+        });
 
         const replyHandler = async (finalResponse: string) => {
             console.log(`[PID:${process.pid}] [${currentCorrId}] replyHandler called length=${finalResponse.length} hasDispatched=${hasDispatchedFinalReply}`);
@@ -992,6 +1113,7 @@ export async function processTelegramMessage(ctx: Context) {
             }),
             flowTimeout
         ]);
+        if (flowTimeoutId) clearTimeout(flowTimeoutId);
 
         if (timeoutResult !== null) {
             flowAbortController.abort();
@@ -1269,10 +1391,15 @@ bot.command("searchmemory", async (ctx) => {
 });
 
 bot.command("clearall", async (ctx) => {
+    const userId = ctx.from?.id ? String(ctx.from.id) : "";
+    if (authManager.isAuthEnabled() && !authManager.isAdmin(userId)) {
+        await ctx.reply("⛔ Only an administrator can execute /clearall.");
+        return;
+    }
     try {
         await memory.clearAllMemory();
         await ctx.reply("🧹 All memory layers (SQLite interactions, Knowledge facts, Summaries, and Vector embeddings) have been completely wiped.");
-        DashboardLogger.log(`[System] User executed /clearall.`);
+        DashboardLogger.log(`[System] Admin executed /clearall.`);
     } catch (e: any) {
         await ctx.reply("❌ Error performing clearall.");
     }
@@ -1372,6 +1499,9 @@ app.post("/api/chat", async (req: Request, res: Response) => {
 
     DashboardLogger.log(`[WebChat] Inbound from dashboard user.`);
 
+    const reqId = `web_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
     let agentResponse = "";
 
     try {
@@ -1381,12 +1511,21 @@ app.post("/api/chat", async (req: Request, res: Response) => {
             false,
             async (content) => {
                 agentResponse = content;
-                DashboardLogger.log(`[WebChat Outbound] ${content}`);
-            }
+                DashboardLogger.log(`[WebChat Outbound] ${content.slice(0, 200)}`);
+            },
+            undefined,
+            false,
+            controller.signal,
+            reqId
         );
+        if (controller.signal.aborted && !agentResponse) {
+            return res.status(504).json({ error: "Request exceeded 90-second execution window." });
+        }
         res.json({ response: agentResponse });
     } catch (err: any) {
         res.status(500).json({ error: err.message || "Internal Server Error" });
+    } finally {
+        clearTimeout(timer);
     }
 });
 
@@ -1578,7 +1717,11 @@ app.get("/healthz", (req: Request, res: Response) => {
 app.get("/readyz", async (req: Request, res: Response) => {
     try {
         const memoryOk = await memory.checkHealth().then(h => h.sqlite.status === "connected").catch(() => false);
-        const routerOk = await router.checkHealth().then(h => (h.gemini?.status === "connected" || h.gemini?.status === "healthy") || (h.groq?.status === "connected" || h.groq?.status === "healthy")).catch(() => false);
+        const routerOk = await router.checkHealth().then(h =>
+            (h.gemini?.status === "connected" && !h.gemini?.fallbackMode) ||
+            (h.groq?.status === "connected" && !h.groq?.fallbackMode) ||
+            (h.ollama?.status === "connected" && !h.ollama?.fallbackMode)
+        ).catch(() => false);
         const authOk = !authManager.isAuthEnabled() || authManager.isReady();
 
         const isFullyReady = memoryOk && routerOk && authOk;
@@ -1609,10 +1752,6 @@ app.get("/health", (req: Request, res: Response) => {
     res.status(200).send("OK");
 });
 
-app.get("/api/status", (req: Request, res: Response) => {
-    res.status(200).json({ status: "online", bot: isBotRunning ? "polling" : "idle", uptime: Math.floor(process.uptime()) });
-});
-
 app.get("*", (req: Request, res: Response) => {
     res.sendFile(path.join(dashboardPath, "index.html"), (err) => {
         if (err) res.status(404).send("Dashboard not built.");
@@ -1621,7 +1760,8 @@ app.get("*", (req: Request, res: Response) => {
 
 
 export const startServer = async (initialPort?: number) => {
-    if (!process.env.TELEGRAM_TOKEN) {
+    const token = process.env.TELEGRAM_TOKEN || process.env.TELEGRAM_BOT_TOKEN;
+    if (!token) {
         console.error("[Fatal] TELEGRAM_TOKEN missing.");
         process.exit(1);
     }
@@ -1650,10 +1790,18 @@ export const startServer = async (initialPort?: number) => {
 
             // Start Clockwork Scheduler
             Clockwork.setExecutor(async (prompt: string) => {
-                await executeAutonomousFlow(
-                    prompt, "CLOCKWORK_SCHEDULER", false,
-                    async (content) => { DashboardLogger.log(`[Clockwork] Result: ${content.slice(0, 200)}`); }
-                );
+                const reqId = `cron_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 90000);
+                try {
+                    await executeAutonomousFlow(
+                        prompt, "CLOCKWORK_SCHEDULER", false,
+                        async (content) => { DashboardLogger.log(`[Clockwork] Result: ${content.slice(0, 200)}`); },
+                        undefined, false, controller.signal, reqId
+                    );
+                } finally {
+                    clearTimeout(timer);
+                }
             });
             await Clockwork.boot();
 
@@ -1725,26 +1873,32 @@ export const startServer = async (initialPort?: number) => {
                         try {
                             // Delete any lingering webhook to prevent 409 Conflict with getUpdates
                             await bot.telegram.deleteWebhook({ drop_pending_updates: false }).catch(() => {});
-                            
+
+                            if (isStopping) return;
                             isBotRunning = true;
-                            // Launch polling in background
+                            DashboardLogger.log(`✅ Polling started (attempt ${retryCount + 1}).`);
+                            // In Telegraf v4, bot.launch() resolves only when stopped or rejects on error
                             await bot.launch({
                                 dropPendingUpdates: false,
                                 allowedUpdates: ["message", "edited_message", "callback_query"]
                             });
-                            DashboardLogger.log("✅ Polling active.");
+                            isBotRunning = false;
                         } catch (err: any) {
                             isBotRunning = false;
-                            const isConflict = err.message?.includes("409") || err.message?.includes("Conflict");
+                            if (isStopping) return;
+                            const sanitized = sanitizeTelegramError(err);
+                            const isConflict = sanitized.includes("409") || sanitized.includes("Conflict");
+                            const waitMs = Math.min(30000, 3000 * Math.pow(1.5, retryCount));
                             if (isConflict) {
-                                const waitMs = Math.min(30000, 3000 * Math.pow(1.5, retryCount));
                                 console.warn(`[Telegram] ⚠️ 409 Conflict detected (another bot instance is running). Retrying in ${Math.round(waitMs)}ms (attempt ${retryCount + 1})...`);
-                                if (!isStopping) {
-                                    setTimeout(() => startPollingWithRetry(retryCount + 1), waitMs);
-                                }
                             } else {
-                                console.error("[Telegram] Polling error / Init failure:", sanitizeTelegramError(err));
+                                console.error(`[Telegram] Polling error / Init failure: ${sanitized}. Retrying in ${Math.round(waitMs)}ms (attempt ${retryCount + 1})...`);
+                                console.warn("[Telegram] Local dashboard (/api/chat) remains available during Telegram reconnect.");
                             }
+                            pollingRetryTimer = setTimeout(() => {
+                                pollingRetryTimer = null;
+                                startPollingWithRetry(retryCount + 1);
+                            }, waitMs);
                         }
                     };
 
@@ -1766,6 +1920,10 @@ export const startServer = async (initialPort?: number) => {
 export const stopServer = async (server: any, signal: string = "SIGTERM") => {
     if (isStopping) return;
     isStopping = true;
+    if (pollingRetryTimer) {
+        clearTimeout(pollingRetryTimer);
+        pollingRetryTimer = null;
+    }
     try {
         console.log(`[Telegram] Initiating graceful shutdown (signal: ${signal})...`);
         if (bot && typeof bot.stop === "function" && isBotRunning) {

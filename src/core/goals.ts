@@ -18,31 +18,51 @@ export interface Goal {
  * Manages persistent long-term objectives for the agent.
  */
 export class GoalManager {
-    private storagePath: string = GOALS_STORAGE_PATH;
+    private storagePath: string;
+    private initPromise: Promise<void> | null = null;
 
-    constructor() {
-        this.initStorage();
+    constructor(storagePath: string = GOALS_STORAGE_PATH) {
+        this.storagePath = storagePath;
     }
 
-    private async initStorage() {
-        try {
-            await fs.access(this.storagePath);
-        } catch {
-            await this.saveGoals([]);
+    private async ensureStorageDir(): Promise<void> {
+        const dir = path.dirname(this.storagePath);
+        await fs.mkdir(dir, { recursive: true });
+    }
+
+    public async initStorage(): Promise<void> {
+        if (!this.initPromise) {
+            this.initPromise = (async () => {
+                await this.ensureStorageDir();
+                try {
+                    await fs.access(this.storagePath);
+                } catch {
+                    await this.saveGoals([]);
+                }
+            })().catch((err) => {
+                this.initPromise = null;
+                throw err;
+            });
         }
+        return this.initPromise;
     }
 
     private async getGoals(): Promise<Goal[]> {
         try {
+            await this.ensureStorageDir();
             const data = await fs.readFile(this.storagePath, "utf-8");
             return JSON.parse(data);
-        } catch {
+        } catch (error: any) {
+            if (error?.code === "ENOENT") {
+                return [];
+            }
             return [];
         }
     }
 
     private async saveGoals(goals: Goal[]) {
         try {
+            await this.ensureStorageDir();
             await fs.writeFile(this.storagePath, JSON.stringify(goals, null, 2), "utf-8");
         } catch (error: any) {
             console.error("[Oracle] Failed to save goals:", error.message);

@@ -55,6 +55,10 @@ const TOOL_DOMAINS: Record<string, { toolNames: string[]; keywords: RegExp }> = 
         toolNames: ["manage_scheduled_tasks"],
         keywords: /\b(schedule|schedules|scheduled|clockwork|cron|timer|periodic|recurring|every minute|every hour|interval)\b/i
     },
+    architecture: {
+        toolNames: ["visualize_architecture"],
+        keywords: /\b(visualize|visualise|draw|show|generate|create|render|display)\b.*\b(architecture|mermaid|diagram)\b|\b(architecture diagram|mermaid diagram|system architecture|project architecture|openclaw echo architecture)\b/i
+    },
     system_audit: {
         toolNames: ["run_system_audit", "visualize_architecture", "generate_data_chart", "generate_project_manual"],
         keywords: /\b(audit|health|diagnose|architecture|diagram|mermaid|chart|plot|graph|manual|system state)\b/i
@@ -69,7 +73,7 @@ const TOOL_DOMAINS: Record<string, { toolNames: string[]; keywords: RegExp }> = 
     },
     time: {
         toolNames: ["get_current_time"],
-        keywords: /\b(what time|current time|what is the time|today's date|current date|what day is it|clock)\b/i
+        keywords: /\b(what'?s?\s+(?:the\s+)?time|what time|current time|what is the time|tell me the time|time is it|time now|current ist|time in (?:india|kolkata|ist|utc|gmt|[a-z]+\/[a-z_]+)|what'?s?\s+today'?s date|today'?s date|date today|current date|what is the date|date and time|date,\s*time|time and date|timezone|time zone|utc offset|what day is it|clock)\b/i
     },
     conversation: {
         toolNames: ["get_conversation_context"],
@@ -80,7 +84,8 @@ const TOOL_DOMAINS: Record<string, { toolNames: string[]; keywords: RegExp }> = 
 /**
  * Compact core toolkit used when an action query does not strictly match a single domain.
  */
-const DEFAULT_CORE_TOOLS = ["get_conversation_context", "web_search", "local_file_system", "run_sandbox_code", "search_memory", "manage_project_goals"];
+const DEFAULT_CORE_TOOLS = ["web_search", "local_file_system", "run_sandbox_code", "manage_project_goals"];
+const MEMORY_QUESTION = /\b(remember|recall|what did i|what was my|what is my|my name|my project|saved|earlier|previously|last time|did i (say|tell|mention))\b/i;
 
 export class ToolSelector {
     /**
@@ -121,26 +126,25 @@ export class ToolSelector {
             };
         }
 
-        // 3. Conversational Pipeline: Load conversationContextTool (mandatory tool-driven pipeline)
+        // 3. Conversational Pipeline: No tool schemas needed
         if (isSimpleConversation(trimmed)) {
-            const convTool = SkillRegistry.getToolByName("get_conversation_context");
-            const tools = convTool ? [convTool] : [];
             return {
-                tools,
+                tools: [],
                 category: "conversation",
-                tokenEstimate: tools.length * 200,
-                reason: "Conversational query: loaded get_conversation_context tool for grounded dialogue."
+                tokenEstimate: 0,
+                reason: "Conversational query: no tool schemas sent."
             };
         }
 
-        // 4. Fallback for unclassified queries: Load compact core set (guaranteeing at least 1 tool)
-        const coreTools = DEFAULT_CORE_TOOLS
+        // 4. Fallback for unclassified queries: Load compact core set
+        const extraTools = MEMORY_QUESTION.test(trimmed) ? ["search_memory"] : [];
+        const coreTools = [...DEFAULT_CORE_TOOLS, ...extraTools]
             .map(name => SkillRegistry.getToolByName(name))
             .filter(Boolean);
 
         return {
             tools: coreTools,
-            category: "core_default",
+            category: extraTools.length > 0 ? "core_default+memory" : "core_default",
             tokenEstimate: coreTools.length * 360,
             reason: `Unclassified query: loaded compact core toolkit (${coreTools.length} tools).`
         };
