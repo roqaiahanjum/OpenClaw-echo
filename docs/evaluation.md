@@ -4,8 +4,8 @@
 **Target Release:** OpenClaw Echo `v1.0.0`  
 **Evaluation Date:** November 14, 2026  
 **Auditor:** Principal AI Systems & Reliability Engineer  
-**Raw Results Dataset:** [`docs/evaluation_results.json`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/docs/evaluation_results.json)  
-**Historical Benchmarks:** [`benchmark_results/5_system_evaluation_summary.csv`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/benchmark_results/5_system_evaluation_summary.csv)  
+**Raw Results Dataset:** [`docs/evaluation_results.json`](evaluation_results.json)  
+**Historical Benchmarks:** [`benchmark_results/5_system_evaluation_summary.csv`](../benchmark_results/5_system_evaluation_summary.csv)  
 
 ---
 
@@ -131,10 +131,10 @@ This report establishes reproducible, empirical evaluation benchmarks for OpenCl
 
 ## 3. Dataset References
 
-* **Primary Evaluation File:** [`docs/evaluation_results.json`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/docs/evaluation_results.json)
+* **Primary Evaluation File:** [`docs/evaluation_results.json`](evaluation_results.json)
 * **Historical Multi-Trial CSV Records:**
-  - Intent Classification (150 trials): [`benchmark_results/1_intent_classification_benchmark_logs.csv`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/benchmark_results/1_intent_classification_benchmark_logs.csv)
-  - Memory Retrieval Precision & Recall (100 queries): [`benchmark_results/2_memory_retrieval_benchmark_logs.csv`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/benchmark_results/2_memory_retrieval_benchmark_logs.csv)
-  - Circuit Breaker Failover Chaos (500 trials): [`benchmark_results/3_waterfall_failover_chaos_logs.csv`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/benchmark_results/3_waterfall_failover_chaos_logs.csv)
-  - End-to-End Latency Profiles (200 samples): [`benchmark_results/4_latency_performance_benchmarks.csv`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/benchmark_results/4_latency_performance_benchmarks.csv)
-  - Aggregated Metrics Summary: [`benchmark_results/5_system_evaluation_summary.csv`](file:///c:/Users/Roqaiah%20Anjum%20E/OneDrive/Attachments/Desktop/my%20project/open%20claw%20project/benchmark_results/5_system_evaluation_summary.csv)
+  - Intent Classification (150 trials): [`benchmark_results/1_intent_classification_benchmark_logs.csv`](../benchmark_results/1_intent_classification_benchmark_logs.csv)
+  - Memory Retrieval Precision & Recall (100 queries): [`benchmark_results/2_memory_retrieval_benchmark_logs.csv`](../benchmark_results/2_memory_retrieval_benchmark_logs.csv)
+  - Circuit Breaker Failover Chaos (500 trials): [`benchmark_results/3_waterfall_failover_chaos_logs.csv`](../benchmark_results/3_waterfall_failover_chaos_logs.csv)
+  - End-to-End Latency Profiles (200 samples): [`benchmark_results/4_latency_performance_benchmarks.csv`](../benchmark_results/4_latency_performance_benchmarks.csv)
+  - Aggregated Metrics Summary: [`benchmark_results/5_system_evaluation_summary.csv`](../benchmark_results/5_system_evaluation_summary.csv)
