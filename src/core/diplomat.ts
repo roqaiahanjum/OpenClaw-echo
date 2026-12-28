@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as nodemailer from "nodemailer";
 
 export type SmtpOutcome =
@@ -45,13 +46,29 @@ export function formatSendEmailResult(recipient: string, emailSubject: string, r
     return `Email delivery unconfirmed: server did not accept recipient ${recipient}. Accepted: [${res.accepted.join(", ")}]. [Outcome: ${res.outcome}].`;
 }
 
+export function hashEmailScopeForLog(chatId: string): string {
+    const scope = String(chatId || "").trim();
+    if (!scope) return "none";
+    return crypto.createHash("sha256").update(scope).digest("hex").slice(0, 8);
+}
+
+export function getPendingEmailDraftCount(): number {
+    return pendingEmailDrafts.size;
+}
+
+export function getActiveEmailTransportForLog(): "brevo_https" | "smtp_fallback" {
+    return stripWrappingQuotes(process.env.BREVO_API_KEY || "") ? "brevo_https" : "smtp_fallback";
+}
+
 export function stagePendingEmailDraft(
     chatId: string,
     draft: { to: string; subject: string; body: string },
     now: number = Date.now()
 ): { ok: true; draft: PendingEmailDraft; preview: string } | { ok: false; error: string } {
     const scope = String(chatId || "").trim();
+    const scopeHash = hashEmailScopeForLog(scope);
     if (!scope) {
+        console.log(`[EmailGate:Stage] ok=false scopeHash=${scopeHash} reason=missing_scope mapSize=${pendingEmailDrafts.size}`);
         return { ok: false, error: "Email staging refused: no chat scope was provided by the server." };
     }
     const to = String(draft.to || "").trim();
@@ -59,12 +76,15 @@ export function stagePendingEmailDraft(
     const body = String(draft.body || "").trim();
 
     if (!validateRecipientEmail(to)) {
+        console.log(`[EmailGate:Stage] ok=false scopeHash=${scopeHash} reason=invalid_recipient mapSize=${pendingEmailDrafts.size}`);
         return { ok: false, error: `Invalid recipient email address format: '${to}'` };
     }
     if (!subject) {
+        console.log(`[EmailGate:Stage] ok=false scopeHash=${scopeHash} reason=missing_subject mapSize=${pendingEmailDrafts.size}`);
         return { ok: false, error: "Cannot stage email: missing required subject line." };
     }
     if (!body) {
+        console.log(`[EmailGate:Stage] ok=false scopeHash=${scopeHash} reason=missing_body mapSize=${pendingEmailDrafts.size}`);
         return { ok: false, error: "Cannot stage email: missing required message body." };
     }
 
@@ -77,6 +97,7 @@ export function stagePendingEmailDraft(
         expiresAt: now + EMAIL_DRAFT_TTL_MS
     };
     pendingEmailDrafts.set(scope, stored);
+    console.log(`[EmailGate:Stage] ok=true scopeHash=${scopeHash} expiresAt=${new Date(stored.expiresAt).toISOString()} mapSize=${pendingEmailDrafts.size}`);
 
     const preview = [
         "Email confirmation required (NOT sent yet).",
@@ -121,15 +142,19 @@ export async function confirmAndSendPendingEmailDraft(
     now: number = Date.now()
 ): Promise<{ status: "NO_DRAFT" | "EXPIRED" | "SENT" | "FAILED"; message: string; result?: SendReportResult }> {
     const scope = String(chatId || "").trim();
+    const scopeHash = hashEmailScopeForLog(scope);
     if (!scope) {
+        console.log(`[EmailGate:Confirm] scopeHash=${scopeHash} status=NO_DRAFT reason=missing_scope transport=none`);
         return { status: "NO_DRAFT", message: "No chat scope provided for email confirmation." };
     }
     const draft = pendingEmailDrafts.get(scope);
     if (!draft) {
+        console.log(`[EmailGate:Confirm] scopeHash=${scopeHash} status=NO_DRAFT reason=not_found transport=none`);
         return { status: "NO_DRAFT", message: "No pending email draft found for this chat." };
     }
     if (now >= draft.expiresAt) {
         pendingEmailDrafts.delete(scope);
+        console.log(`[EmailGate:Confirm] scopeHash=${scopeHash} status=EXPIRED transport=none`);
         return {
             status: "EXPIRED",
             message: "Your pending email draft expired after 5 minutes and was not sent. Please ask again to create a new draft."
@@ -138,6 +163,7 @@ export async function confirmAndSendPendingEmailDraft(
 
     // Consume the draft before sending so concurrent YES messages cannot double-send.
     pendingEmailDrafts.delete(scope);
+    const transport = getActiveEmailTransportForLog();
 
     try {
         const res = await Diplomat.sendReport({
@@ -145,13 +171,16 @@ export async function confirmAndSendPendingEmailDraft(
             subject: draft.subject,
             body: draft.body
         });
+        const status = res.success ? "SENT" : "FAILED";
+        console.log(`[EmailGate:Confirm] scopeHash=${scopeHash} status=${status} outcome=${res.outcome} transport=${transport}`);
         const message = formatSendEmailResult(draft.to, draft.subject, res);
         return {
-            status: res.success ? "SENT" : "FAILED",
+            status,
             message,
             result: res
         };
     } catch (err: any) {
+        console.log(`[EmailGate:Confirm] scopeHash=${scopeHash} status=FAILED outcome=EXCEPTION transport=${transport}`);
         const safeMsg = sanitizeSmtpError(err?.message || String(err));
         return {
             status: "FAILED",
