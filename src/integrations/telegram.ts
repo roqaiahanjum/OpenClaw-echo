@@ -27,7 +27,7 @@ import { classifyUserIntent, classifyUserIntentAsync } from "../core/intentClass
 import { WebhookTracker } from "./webhookTracker";
 import { telemetry } from "./telemetry";
 import { PROJECT_BRIEF } from "../core/projectBrief";
-import { hasStoredEmailDraft, confirmAndSendPendingEmailDraft, cancelPendingEmailDraft } from "../core/diplomat";
+import { hasStoredEmailDraft, confirmAndSendPendingEmailDraft, cancelPendingEmailDraft, getPendingEmailDraftCount, hashEmailScopeForLog } from "../core/diplomat";
 
 console.log(`[PID:${process.pid}] Bot initialization`);
 let updateCounter = 0;
@@ -294,16 +294,22 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
         const chatScope = chatId?.toString() || 'default';
 
         // Server-side email confirmation gate: intercept explicit YES/CONFIRM/CANCEL only when this chat has a stored draft
-        if (!isPhoto && hasStoredEmailDraft(chatScope)) {
-            const normalizedReply = String(input || "").trim();
-            if (/^(?:yes|confirm|confirm\s+send|send\s+it)[\s!.?]*$/i.test(normalizedReply)) {
+        const hasDraft = !isPhoto && hasStoredEmailDraft(chatScope);
+        const normalizedReply = String(input || "").trim();
+        const matchesConfirm = /^(?:yes|confirm|confirm\s+send|send\s+it)[\s!.?]*$/i.test(normalizedReply);
+        const matchesCancel = /^(?:cancel|cancel\s+send|no|discard|abort)[\s!.?]*$/i.test(normalizedReply);
+        if (hasDraft || matchesConfirm || matchesCancel) {
+            console.log(`[EmailGate:Check] reqId=${requestId || "N/A"} scopeHash=${hashEmailScopeForLog(chatScope)} hasDraft=${hasDraft} mapSize=${getPendingEmailDraftCount()} isPhoto=${isPhoto} replyLen=${normalizedReply.length} matchesConfirm=${matchesConfirm} matchesCancel=${matchesCancel}`);
+        }
+        if (hasDraft) {
+            if (matchesConfirm) {
                 const outcome = await confirmAndSendPendingEmailDraft(chatScope);
                 await safeReply(outcome.message);
                 await memory.addInteraction(input, outcome.message, chatScope)
                     .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
                 return;
             }
-            if (/^(?:cancel|cancel\s+send|no|discard|abort)[\s!.?]*$/i.test(normalizedReply)) {
+            if (matchesCancel) {
                 cancelPendingEmailDraft(chatScope);
                 const cancelMsg = "❌ Pending email draft cancelled and discarded. No email was sent.";
                 await safeReply(cancelMsg);
@@ -716,7 +722,11 @@ Context: ${context}`;
                         }
 
                         // Deliver exact verbatim confirmation preview for staged emails without LLM paraphrasing
-                        if (toolCall.name === "send_email_report" && String(output).startsWith("Email confirmation required (NOT sent yet).")) {
+                        const startsWithPreview = String(output).startsWith("Email confirmation required (NOT sent yet).");
+                        if (toolCall.name === "send_email_report") {
+                            console.log(`[EmailGate:Preview] reqId=${requestId || "N/A"} scopeHash=${hashEmailScopeForLog(chatScope)} startsWithPreview=${startsWithPreview}`);
+                        }
+                        if (toolCall.name === "send_email_report" && startsWithPreview) {
                             await safeReply(String(output));
                             await memory.addInteraction(input, String(output), chatScope)
                                 .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
