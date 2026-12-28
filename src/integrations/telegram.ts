@@ -27,6 +27,7 @@ import { classifyUserIntent, classifyUserIntentAsync } from "../core/intentClass
 import { WebhookTracker } from "./webhookTracker";
 import { telemetry } from "./telemetry";
 import { PROJECT_BRIEF } from "../core/projectBrief";
+import { hasStoredEmailDraft, confirmAndSendPendingEmailDraft, cancelPendingEmailDraft } from "../core/diplomat";
 
 console.log(`[PID:${process.pid}] Bot initialization`);
 let updateCounter = 0;
@@ -79,7 +80,7 @@ app.use(express.static(dashboardPath));
 
 const PORT = parseInt(process.env.PORT || "3005");
 const WEBHOOK_PATH = "/api/webhook";
-const CHAT_SCOPED_TOOLS = new Set(["search_memory", "delegate_task"]);
+const CHAT_SCOPED_TOOLS = new Set(["search_memory", "delegate_task", "send_email_report"]);
 
 let activePersonality: PersonalityMode = "standard";
 let isBotRunning = false;
@@ -291,6 +292,26 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
         DashboardLogger.log(`[Flow] Step 2: Retrieving context across 4 memory layers...`);
         let context = "";
         const chatScope = chatId?.toString() || 'default';
+
+        // Server-side email confirmation gate: intercept explicit YES/CONFIRM/CANCEL only when this chat has a stored draft
+        if (!isPhoto && hasStoredEmailDraft(chatScope)) {
+            const normalizedReply = String(input || "").trim();
+            if (/^(?:yes|confirm|confirm\s+send|send\s+it)[\s!.?]*$/i.test(normalizedReply)) {
+                const outcome = await confirmAndSendPendingEmailDraft(chatScope);
+                await safeReply(outcome.message);
+                await memory.addInteraction(input, outcome.message, chatScope)
+                    .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
+                return;
+            }
+            if (/^(?:cancel|cancel\s+send|no|discard|abort)[\s!.?]*$/i.test(normalizedReply)) {
+                cancelPendingEmailDraft(chatScope);
+                const cancelMsg = "❌ Pending email draft cancelled and discarded. No email was sent.";
+                await safeReply(cancelMsg);
+                await memory.addInteraction(input, cancelMsg, chatScope)
+                    .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
+                return;
+            }
+        }
         const recentHistoryRows = await memory.getRecentTurns(chatScope, 5).catch(() => []);
         const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
         const localIntent = classifyUserIntent(input, recentDialogueTurns);
@@ -686,6 +707,14 @@ Context: ${context}`;
                         executedToolCalls.push({ name: toolCall.name, args: toolCall.args, output: String(output) });
                         if (requestId) {
                             console.log(`[StructuredLog] [RequestId:${requestId}] [Event:ToolResult] [Tool:${toolCall.name}] [DurationMs:${toolDuration}] [Status:${output.startsWith("Error executing tool") ? "FAILED" : "OK"}]`);
+                        }
+
+                        // Deliver exact verbatim confirmation preview for staged emails without LLM paraphrasing
+                        if (toolCall.name === "send_email_report" && String(output).startsWith("Email confirmation required (NOT sent yet).")) {
+                            await safeReply(String(output));
+                            await memory.addInteraction(input, String(output), chatScope)
+                                .catch(err => console.warn("[Memory] Background interaction persistence warning:", err.message));
+                            return;
                         }
 
                         // ◄── HYBRID VERIFIER (LOCAL + GEMINI FALLBACK) ──►

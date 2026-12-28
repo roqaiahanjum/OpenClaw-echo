@@ -96,13 +96,13 @@ export function localVerifyToolResult(toolName: string, args: any, output: strin
     // 4. Specific Rule: send_email_report
     if (toolName === "send_email_report") {
         const lower = trimmedOutput.toLowerCase();
-        if (lower.startsWith("email sent successfully")) {
+        if (lower.startsWith("email sent successfully") || lower.startsWith("email confirmation required")) {
             return {
                 status: "pass",
                 reason: `Local verification passed: ${trimmedOutput}`
             };
         }
-        if (lower.startsWith("failed to send email") || lower.includes("smtp credentials not configured") || lower.includes("error")) {
+        if (lower.startsWith("failed to send email") || lower.startsWith("failed to prepare email") || lower.includes("smtp credentials not configured") || lower.includes("error")) {
             return {
                 status: "fail",
                 reason: `Local verification failed: ${trimmedOutput}`
