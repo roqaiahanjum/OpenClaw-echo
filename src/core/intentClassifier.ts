@@ -250,6 +250,25 @@ export function classifyUserIntent(input: string, contextTurns?: Array<{ user: s
 
     const actualCodeIntent = hasCodeIntent && !isTextSummaryOnly;
 
+    // C2. Prioritize explicit email actions (and email retries) BEFORE follow-up classification
+    const emailActionPattern = /\b(send\s+(?:an?\s+|the\s+|me\s+an?\s+)?(?:email|mail)|email\s+to|mail\s+to|smtp|send_email|email\s+report|send\s+(?:it\s+)?to\s+[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/i;
+    const isEmailPrompt = emailActionPattern.test(lower) || (lower.includes("@") && lower.includes("send"));
+    const lastTurnForEmail = contextTurns && contextTurns.length > 0 ? contextTurns[contextTurns.length - 1] : null;
+    const lastUserForEmail = lastTurnForEmail ? (typeof lastTurnForEmail === "string" ? lastTurnForEmail : (lastTurnForEmail.user || "")) : "";
+    const lastBotForEmail = lastTurnForEmail ? (typeof lastTurnForEmail === "string" ? "" : (lastTurnForEmail.bot || "")) : "";
+    const lastWasEmail = emailActionPattern.test(lastUserForEmail.toLowerCase()) || /send_email_report|email confirmation required/i.test(lastBotForEmail);
+    const isEmailRetryFollowUp = lastWasEmail && /\b(try\s+again|retry|resend|send\s+(?:it|again)|send\s+the\s+email\s+again)\b/i.test(lower);
+
+    if (isEmailPrompt || isEmailRetryFollowUp) {
+        return {
+            intent: "GENERAL_TOOL",
+            primaryAgent: "conversation",
+            reason: "Email action detected; routing to autonomous tool execution pipeline with send_email_report.",
+            targetAgents: ["conversation"],
+            confidence: 0.95
+        };
+    }
+
     // D. Multi-Turn Context Follow-Up Resolution
     // Resolves follow-ups using both ongoing dialogue history and current task objective
     if (isFollowUpQuery(trimmed, contextTurns)) {
@@ -293,17 +312,7 @@ export function classifyUserIntent(input: string, contextTurns?: Array<{ user: s
         };
     }
 
-    // E. Subsystem Tools: Email, Git, Clockwork, Goals
-    if (/\b(send\s+(?:an?\s+|the\s+|me\s+an?\s+)?(?:email|mail)|email\s+to|mail\s+to|smtp|send_email|email\s+report|send\s+(?:it\s+)?to\s+[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/i.test(lower) || (lower.includes("@") && lower.includes("send"))) {
-        return {
-            intent: "GENERAL_TOOL",
-            primaryAgent: "conversation",
-            reason: "Email action detected; routing to autonomous tool execution pipeline with send_email_report.",
-            targetAgents: ["conversation"],
-            confidence: 0.95
-        };
-    }
-
+    // E. Subsystem Tools: Git, Clockwork, Goals
     if (GENERAL_TOOL_PATTERNS.some(p => p.test(lower))) {
         return {
             intent: "GENERAL_TOOL",

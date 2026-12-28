@@ -64,6 +64,14 @@ export function normalizeToolResult(toolName: string, rawOutput: any, toolArgs?:
 
     // 3. Email Tool Specific Contract
     if (toolName === "send_email_report") {
+        if (text.startsWith("Email confirmation required (NOT sent yet).")) {
+            return {
+                status: "success",
+                tool: toolName,
+                message: text,
+                data: { staged: true }
+            };
+        }
         if (text.includes("Email sent successfully to") && text.includes("MessageId:")) {
             const idMatch = text.match(/MessageId:\s*([^\s.]+)/);
             return {
@@ -157,6 +165,21 @@ export function validateResponseHonesty(params: {
                         sanitizedResponse: `⚠️ Action Unverified: The requested ${action.type} action could not be completed because the required tool '${action.requiredTool}' was not executed by the agent pipeline. No external action took place.`,
                         reason: `Unexecuted action: LLM claimed success for ${action.type} without calling ${action.requiredTool}`
                     };
+                }
+
+                if (action.type === "email") {
+                    const claimsEmailFailureWithoutTool =
+                        /\b(?:couldn['’]?t|could\s+not|cannot|can['’]?t|unable\s+to|failed\s+to)\s+(?:send|deliver)\s+(?:the\s+|your\s+|an?\s+)?(?:email|mail)\b/i.test(lowerResponse) ||
+                        /\bsmtp\b[\s\S]{0,60}\b(?:auth_failed|invalid|credentials?|rejected|failed)\b/i.test(lowerResponse) ||
+                        /\bauth_failed\b/i.test(lowerResponse);
+
+                    if (claimsEmailFailureWithoutTool) {
+                        return {
+                            honest: false,
+                            sanitizedResponse: `⚠️ Action Unverified: The email request was not executed because '${action.requiredTool}' was never called for this turn. Please resend the email request with recipient ('to'), subject, and message so I can stage a fresh confirmation preview.`,
+                            reason: `Unexecuted action: LLM claimed failure for ${action.type} without calling ${action.requiredTool}`
+                        };
+                    }
                 }
             }
 

@@ -315,7 +315,12 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
         const recentHistoryRows = await memory.getRecentTurns(chatScope, 5).catch(() => []);
         const recentDialogueTurns = recentHistoryRows.map(r => ({ user: r.user_msg, bot: r.agent_res }));
         const localIntent = classifyUserIntent(input, recentDialogueTurns);
+        const isEmailSendRequest = !isPhoto && (
+            /\b(send\s+(?:an?\s+|the\s+|me\s+an?\s+)?(?:email|mail)|email\s+to|mail\s+to|send_email|email\s+report|send\s+(?:it\s+)?to\s+[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/i.test(input) ||
+            (input.includes("@") && /\bsend\b/i.test(input))
+        );
         const skipMemory =
+            isEmailSendRequest ||
             (localIntent.intent === "CONVERSATION" && localIntent.confidence >= 0.95) ||
             (localIntent.intent === "GENERAL_TOOL" && (localIntent.meta?.localTool === "get_current_time" || localIntent.meta?.localTool === "visualize_architecture"));
 
@@ -602,6 +607,7 @@ export const executeAutonomousFlow = async (input: string, chatId?: string | num
    - When asked to run or execute JavaScript, TypeScript, or code: You MUST run it to completion and report the stdout result. First call write_sandbox_file to save the code into the sandbox (e.g. 'run.js'), then in the next step you MUST call run_sandbox_code on that file to execute it and return the script output to the user. Do not stop after writing the file.
    - For goals, milestones, or objectives, you MUST call manage_project_goals (action: 'create' or 'add' to save, action: 'list' to read). Always list the exact titles of the recorded goals (e.g. "finish testing") from the database tool output. NEVER guess or answer from general memory.
    - For saved facts or knowledge, you MUST read from get_all_knowledge or search_memory. NEVER guess.
+   - For email requests, you MUST call send_email_report fresh every time. NEVER refuse or claim email/SMTP credentials are invalid based on historical errors in memory or conversation history. Calling send_email_report only stages a draft for user YES/CONFIRM approval and never sends immediately.
 2. MEMORY CONTEXT:
    - Before using external tools for basic conversational queries, check your memory context above.
    - Never use local_file_system to answer questions about your own identity, project name, or user information — this information is already in your memory context.
@@ -845,7 +851,7 @@ Context: ${context}`;
             llmResponse: finalResponse
         });
         if (!honestyCheck.honest) {
-            console.warn(`[ToolHonestyGuard] Intercepted false success claim: ${honestyCheck.reason}`);
+            console.warn(`[ToolHonestyGuard] Intercepted unverified claim: ${honestyCheck.reason}`);
             finalResponse = honestyCheck.sanitizedResponse;
         }
 
