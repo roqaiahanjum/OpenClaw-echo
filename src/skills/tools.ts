@@ -8,7 +8,7 @@ import { promisify } from "util";
 import { DashboardLogger } from "../core/logger";
 import { Telemetry } from "../core/telemetry";
 import { SubAgentRunner } from "../core/subagent";
-import { Diplomat } from "../core/diplomat";
+import { Diplomat, sanitizeSmtpError, stagePendingEmailDraft } from "../core/diplomat";
 import { GoalManager } from "../core/goals";
 import { Clockwork } from "../core/clockwork";
 import { SQLITE_DB_PATH, SANDBOX_DIR, ensureStorageDirectories } from "../core/storage";
@@ -1539,7 +1539,7 @@ export const delegateTaskTool = tool(
 );
 
 export const sendEmailReportTool = tool(
-    async ({ to, subject, body }: { to?: string; subject?: string; body?: string }) => {
+    async ({ to, subject, body, chatId }: { to?: string; subject?: string; body?: string; chatId?: string }) => {
         // Validation for missing fields: ask user for missing fields instead of guessing
         const missingFields: string[] = [];
         if (!to || !to.trim()) missingFields.push("recipient email address ('to')");
@@ -1553,40 +1553,29 @@ export const sendEmailReportTool = tool(
         const recipient = to!.trim();
         const emailSubject = subject!.trim();
         const emailBody = body!.trim();
+        const scopedChatId = typeof chatId === "string" ? chatId.trim() : "";
 
-        try {
-            const res = await Diplomat.sendReport({ to: recipient, subject: emailSubject, body: emailBody });
-            if (res.success && res.accepted.some(a => a.toLowerCase().includes(recipient.toLowerCase()) || recipient.toLowerCase().includes(a.toLowerCase()))) {
-                return `Email sent successfully to ${recipient} with subject "${emailSubject}". MessageId: ${res.messageId || 'confirmed'}. [Outcome: ${res.outcome}].`;
-            } else if (res.error) {
-                return `Failed to send email report to ${recipient}: ${res.error}. [Outcome: ${res.outcome}].`;
-            } else if (res.rejected.length > 0 || res.outcome === "SERVER_REJECTED") {
-                return `Failed to send email: recipient ${recipient} was rejected by SMTP server. [Outcome: ${res.outcome}].`;
-            } else if (res.outcome === "AUTH_FAILED") {
-                return `Failed to send email: SMTP authentication failed. Please verify SMTP_USER and SMTP_PASS. [Outcome: AUTH_FAILED].`;
-            } else if (res.outcome === "CONNECTION_FAILED") {
-                return `Failed to send email: Unable to connect to SMTP host. Connection timed out or port blocked. [Outcome: CONNECTION_FAILED].`;
-            } else {
-                return `Email delivery unconfirmed: server did not accept recipient ${recipient}. Accepted: [${res.accepted.join(", ")}]. [Outcome: ${res.outcome}].`;
-            }
-        } catch (error: any) {
-            const rawMsg = error.message || String(error);
-            const pass = process.env.SMTP_PASS || "";
-            const cleanPass = pass.replace(/\s+/g, "");
-            let safeMsg = rawMsg;
-            if (pass.length > 0) safeMsg = safeMsg.split(pass).join("*****");
-            if (cleanPass.length > 0) safeMsg = safeMsg.split(cleanPass).join("*****");
-            console.error(`[send_email_report] Error sending email to ${recipient}: ${safeMsg}`);
-            return `Failed to send email report to ${recipient}: ${safeMsg}`;
+        // Mandatory server-side confirmation gate: NEVER send directly from an LLM tool call.
+        const staged = stagePendingEmailDraft(scopedChatId, {
+            to: recipient,
+            subject: emailSubject,
+            body: emailBody
+        });
+
+        if (!staged.ok) {
+            return `Failed to prepare email to ${recipient}: ${staged.error}`;
         }
+
+        return staged.preview;
     },
     {
         name: "send_email_report",
-        description: "Sends email reports via SMTP. Validates recipient, subject, and body.",
+        description: "Prepares an email draft for ANY valid recipient email address and requests explicit user confirmation before sending. Never sends immediately.",
         schema: z.object({
-            to: z.string().optional().describe("Recipient email address"),
+            to: z.string().optional().describe("Recipient email address (any valid provider)"),
             subject: z.string().optional().describe("Subject of the email"),
-            body: z.string().optional().describe("Body content of the email report")
+            body: z.string().optional().describe("Body content of the email report"),
+            chatId: z.string().optional().describe("Set by the server; must not be supplied by the model")
         })
     }
 );
