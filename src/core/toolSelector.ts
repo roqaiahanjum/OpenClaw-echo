@@ -93,6 +93,27 @@ export class ToolSelector {
      */
     static selectTools(prompt: string, contextTurns?: Array<{ user: string; bot?: string } | string>): ToolSelectionResult {
         const trimmed = prompt.trim();
+
+        // Dedicated email isolation: for explicit direct email requests, offer ONLY send_email_report
+        // so stale dialogue history (e.g. "save to file in the sandbox") or body text ("HTTPS API")
+        // cannot pull in write_sandbox_file / web_search and divert the model away from staging the draft.
+        const isDirectEmailRequest =
+            (/\b(send\s+(?:an?\s+|the\s+|me\s+an?\s+)?(?:email|mail)|email\s+to|mail\s+to|send_email|email\s+report|send\s+(?:it\s+)?to\s+[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/i.test(trimmed) ||
+                (trimmed.includes("@") && /\bsend\b/i.test(trimmed))) &&
+            !/\b(?:research|search\s+(?:the\s+)?web|google|scrape|browse|write\s+(?:a\s+|the\s+)?(?:file|script|code)|save\s+(?:it\s+|this\s+|the\s+email\s+)?to\s+(?:a\s+)?file|run\s+(?:the\s+)?(?:code|script))\b/i.test(trimmed);
+
+        if (isDirectEmailRequest) {
+            const emailTool = SkillRegistry.getToolByName("send_email_report");
+            if (emailTool) {
+                return {
+                    tools: [emailTool],
+                    category: "email",
+                    tokenEstimate: 360,
+                    reason: "Direct email request: isolated strictly to send_email_report (ignoring stale history tools)."
+                };
+            }
+        }
+
         let contextCombined = trimmed;
         if (contextTurns && Array.isArray(contextTurns) && contextTurns.length > 0) {
             const historyStr = contextTurns.map(t => typeof t === "string" ? t : `${t.user || ""} ${t.bot || ""}`).join(" ");

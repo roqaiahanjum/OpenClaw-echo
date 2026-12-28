@@ -1,5 +1,6 @@
 import { classifyUserIntent } from "../intentClassifier";
 import { normalizeToolResult, validateResponseHonesty } from "../toolHonestyGuard";
+import { ToolSelector } from "../toolSelector";
 
 describe("Email routing, staging status, and honesty guard", () => {
     it("prioritizes explicit email requests before follow-up classification", () => {
@@ -85,5 +86,34 @@ describe("Email routing, staging status, and honesty guard", () => {
         });
 
         expect(check.honest).toBe(true);
+    });
+
+    it("isolates direct email requests strictly to send_email_report even with sandbox/file history and HTTPS in message body", () => {
+        const pollutedHistory = [
+            {
+                user: "Send an email to roqaiahanjum9@gmail.com with subject Test and message Hello",
+                bot: "Would you like me to: 1. Save this email content to a file in the sandbox so you can send it manually?"
+            }
+        ];
+
+        const selection = ToolSelector.selectTools(
+            "Send an email to roqaiahanjum9@gmail.com with subject Brevo Live Test and message Testing OpenClaw Echo via Brevo HTTPS API",
+            pollutedHistory
+        );
+        expect(selection.category).toBe("email");
+        expect(selection.tools.map((t: any) => t.name)).toEqual(["send_email_report"]);
+    });
+
+    it("preserves multi-domain selection for genuine search-and-email requests", () => {
+        const selection = ToolSelector.selectTools("Search the web for the latest Python release and send an email to alice@example.com with the summary");
+        const names = selection.tools.map((t: any) => t.name);
+        expect(names).toContain("send_email_report");
+        expect(names).toContain("web_search");
+    });
+
+    it("does not isolate non-send file requests to send_email_report", () => {
+        const selection = ToolSelector.selectTools("Save the email instructions to a file in the sandbox");
+        const names = selection.tools.map((t: any) => t.name);
+        expect(names).toContain("write_sandbox_file");
     });
 });
